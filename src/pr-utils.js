@@ -1,0 +1,758 @@
+export const DEFAULT_SETTINGS = {
+  enabled: true,
+  includeAuthored: true,
+  includeReviewRequested: true,
+  includeAssigned: false,
+  includeDrafts: true,
+  extraQuery: '',
+  syncIntervalMinutes: 2,
+  groupStackedPrs: true,
+  resurfaceDismissedOnUpdate: true,
+  sortOrder: 'priority',
+  showBadge: true,
+};
+
+const BOOLEAN_SETTING_KEYS = [
+  'enabled',
+  'includeAuthored',
+  'includeReviewRequested',
+  'includeAssigned',
+  'includeDrafts',
+  'groupStackedPrs',
+  'resurfaceDismissedOnUpdate',
+  'showBadge',
+];
+
+const PR_URL_RE = /^https?:\/\/github\.com\/([^/?#]+)\/([^/?#]+)\/pull\/(\d+)(?:\/.*)?$/i;
+const CONFLICTING_QUERY_PATTERNS = [
+  { re: /(?:^|\s)(?:is|state):(?:closed|merged)(?=\s|$)/i, reason: 'Filter cannot include is:closed or is:merged (only open PRs are tracked).' },
+  { re: /(?:^|\s)(?:is|type):issue(?=\s|$)/i, reason: 'Filter cannot include is:issue (only pull requests are tracked).' },
+  { re: /^https?:\/\//i, reason: 'Enter GitHub search qualifiers (e.g. org:acme -repo:acme/docs), not a full URL.' },
+];
+
+/**
+ * Validate user-provided additional GitHub search qualifiers.
+ */
+export function validateExtraQuery(extraQuery) {
+  const trimmed = typeof extraQuery === 'string' ? extraQuery.trim() : '';
+  if (!trimmed) return { ok: true, value: '' };
+  for (const rule of CONFLICTING_QUERY_PATTERNS) {
+    if (rule.re.test(trimmed)) {
+      return { ok: false, error: rule.reason };
+    }
+  }
+  return { ok: true, value: trimmed };
+}
+
+/**
+ * Allowlist and validate a settings patch against DEFAULT_SETTINGS.
+ * Note: githubToken is intentionally excluded and stored in its own key.
+ */
+export function sanitizeSettingsPatch(patch, current = DEFAULT_SETTINGS) {
+  const base = { ...DEFAULT_SETTINGS, ...(current || {}) };
+  if (!patch || typeof patch !== 'object') return base;
+
+  const next = { ...base };
+  for (const key of BOOLEAN_SETTING_KEYS) {
+    if (key in patch) {
+      next[key] = Boolean(patch[key]);
+    }
+  }
+
+  if ('extraQuery' in patch && typeof patch.extraQuery === 'string') {
+    next.extraQuery = patch.extraQuery.trim().slice(0, 240);
+  }
+
+  if ('syncIntervalMinutes' in patch) {
+    const n = Number(patch.syncIntervalMinutes);
+    if (Number.isFinite(n)) {
+      next.syncIntervalMinutes = Math.max(1, Math.min(60, Math.round(n)));
+    }
+  }
+
+  if ('sortOrder' in patch && (patch.sortOrder === 'priority' || patch.sortOrder === 'updated')) {
+    next.sortOrder = patch.sortOrder;
+  }
+
+  return next;
+}
+
+/**
+ * Normalize any GitHub pull request URL (including /files, /commits, /checks,
+ * query strings, and hash fragments) into a canonical PR descriptor.
+ */
+export function parsePrUrl(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== 'string') return null;
+  let cleaned = rawUrl.trim();
+  try {
+    const parsed = new URL(cleaned);
+    if (parsed.hostname.toLowerCase() !== 'github.com') return null;
+    cleaned = `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    return null;
+  }
+
+  const match = cleaned.match(PR_URL_RE);
+  if (!match) return null;
+
+  const owner = match[1];
+  const repo = match[2];
+  const number = Number.parseInt(match[3], 10);
+  if (!Number.isFinite(number)) return null;
+
+  const repoFullName = `${owner}/${repo}`;
+  return {
+    key: `${repoFullName.toLowerCase()}#${number}`,
+    owner,
+    repo,
+    repoFullName,
+    number,
+    canonicalUrl: `https://github.com/${owner}/${repo}/pull/${number}`,
+  };
+}
+
+/**
+ * Build GitHub search queries for each enabled category.
+ * When `identityLogin` is provided (session mode), built-in `author:` and
+ * `assignee:` qualifiers use the login directly without mutating `extraQuery`.
+ */
+export function buildGitHubSearchQueries(settings, { identityLogin = null } = {}) {
+  const s = { ...DEFAULT_SETTINGS, ...settings };
+  const baseTerms = ['is:open', 'is:pr'];
+  if (!s.includeDrafts) {
+    baseTerms.push('draft:false');
+  }
+  const extra = (s.extraQuery || '').trim();
+  if (extra) {
+    baseTerms.push(extra);
+  }
+  const base = baseTerms.join(' ');
+  const userTarget = identityLogin || '@me';
+
+  const queries = [];
+  if (s.includeReviewRequested) {
+    queries.push({
+      reason: 'reviewRequested',
+      // Keep @me so team review requests are included alongside direct requests.
+      query: `${base} review-requested:@me sort:updated-desc`,
+    });
+  }
+  if (s.includeAuthored) {
+    queries.push({
+      reason: 'authored',
+      query: `${base} author:${userTarget} sort:updated-desc`,
+    });
+  }
+  if (s.includeAssigned) {
+    queries.push({
+      reason: 'assigned',
+      query: `${base} assignee:${userTarget} sort:updated-desc`,
+    });
+  }
+  return queries;
+}
+
+export function normalizeCiStatus(rawState) {
+  if (!rawState || typeof rawState !== 'string') return null;
+  const s = rawState.toUpperCase();
+  if (s === 'SUCCESS') return 'SUCCESS';
+  if (s === 'FAILURE' || s === 'ERROR') return 'FAILURE';
+  if (s === 'PENDING' || s === 'EXPECTED') return 'PENDING';
+  return null;
+}
+
+export function normalizeReviewDecision(rawDecision) {
+  if (!rawDecision || typeof rawDecision !== 'string') return null;
+  const s = rawDecision.toUpperCase();
+  if (s === 'APPROVED') return 'APPROVED';
+  if (s === 'CHANGES_REQUESTED') return 'CHANGES_REQUESTED';
+  if (s === 'REVIEW_REQUIRED') return 'REVIEW_REQUIRED';
+  if (s === 'COMMENTED') return 'COMMENTED';
+  return null;
+}
+
+function decodeHtmlEntities(str) {
+  if (!str) return '';
+  return str
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)))
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function stripInlineHtml(str) {
+  if (!str || typeof str !== 'string') return '';
+  return decodeHtmlEntities(str.replace(/<[^>]+>/g, ''));
+}
+
+/**
+ * Parse a single GraphQL PR search response page.
+ * Validates the response structure strictly so partial/errored responses are
+ * never treated as authoritative empty sets.
+ */
+export function parseGraphQLSearchPage(payload, reason) {
+  if (!payload || typeof payload !== 'object') {
+    return { valid: false, error: 'Empty GraphQL payload.' };
+  }
+  if (Array.isArray(payload.errors) && payload.errors.length > 0) {
+    const msg = payload.errors.map((e) => e.message).filter(Boolean).join('; ');
+    return { valid: false, error: msg || 'GitHub GraphQL returned errors.' };
+  }
+  const search = payload.data?.search;
+  if (!search || !Array.isArray(search.nodes)) {
+    return { valid: false, error: 'Missing GraphQL search nodes.' };
+  }
+
+  const viewerLogin = payload.data?.viewer?.login || null;
+  const items = [];
+  for (const node of search.nodes) {
+    if (!node || !node.url) continue;
+    const parsed = parsePrUrl(node.url);
+    if (!parsed) continue;
+
+    const rollupState =
+      node.commits?.nodes?.[0]?.commit?.statusCheckRollup?.state ?? null;
+
+    const headRepoFullName =
+      node.headRepository?.nameWithOwner ||
+      (node.headRepositoryOwner?.login && node.headRepository?.name
+        ? `${node.headRepositoryOwner.login}/${node.headRepository.name}`
+        : null);
+
+    items.push({
+      key: parsed.key,
+      owner: parsed.owner,
+      repo: parsed.repo,
+      repoFullName: node.repository?.nameWithOwner || parsed.repoFullName,
+      number: node.number ?? parsed.number,
+      title: (node.title || '').trim() || `PR #${parsed.number}`,
+      url: parsed.canonicalUrl,
+      author: node.author?.login || '',
+      baseRefName: node.baseRefName || null,
+      headRefName: node.headRefName || null,
+      headRepoFullName,
+      isDraft: Boolean(node.isDraft),
+      reviewDecision: normalizeReviewDecision(node.reviewDecision),
+      ciStatus: normalizeCiStatus(rollupState),
+      createdAt: node.createdAt || null,
+      updatedAt: node.updatedAt || null,
+      reasons: [reason],
+    });
+  }
+
+  return {
+    valid: true,
+    viewerLogin,
+    items,
+    pageInfo: {
+      hasNextPage: Boolean(search.pageInfo?.hasNextPage),
+      endCursor: search.pageInfo?.endCursor || null,
+    },
+  };
+}
+
+/**
+ * Strictly parse GitHub's Blackbird PR search JSON response
+ * (`https://github.com/search?type=pullrequests&q=...` with Accept: application/json).
+ * Never traverses arbitrary unrelated payload objects.
+ */
+export function parseBlackbirdSearchJson(payload, reason) {
+  const bb = payload?.payload?.blackbirdSearchRoute;
+  if (!bb || typeof bb !== 'object' || !Array.isArray(bb.results)) {
+    return { valid: false, error: 'Unrecognized GitHub search JSON payload.' };
+  }
+  if (bb.logged_in === false) {
+    return { valid: false, loggedOut: true, error: 'Not signed in to GitHub in Chrome.' };
+  }
+  if (Array.isArray(bb.errors) && bb.errors.length > 0) {
+    const msg = bb.errors
+      .map((e) => (typeof e === 'string' ? e : e?.message || JSON.stringify(e)))
+      .join('; ');
+    return { valid: false, queryError: true, error: `Invalid GitHub search query: ${msg}` };
+  }
+
+  const items = [];
+  const seen = new Set();
+
+  for (const node of bb.results) {
+    if (!node || typeof node !== 'object') continue;
+    const repoObj = node.repo?.repository;
+    const owner = repoObj?.owner_login;
+    const repo = repoObj?.name;
+    const number = Number(node.number);
+    if (!owner || !repo || !Number.isFinite(number) || number <= 0) continue;
+
+    const stateStr = String(node.state || '').toUpperCase();
+    if (node.merged === true || stateStr === 'CLOSED' || stateStr === 'MERGED') {
+      continue;
+    }
+
+    const parsed = parsePrUrl(`https://github.com/${owner}/${repo}/pull/${number}`);
+    if (!parsed || seen.has(parsed.key)) continue;
+    seen.add(parsed.key);
+
+    const rawTitle =
+      typeof node.title === 'string'
+        ? node.title
+        : typeof node.hl_title === 'string'
+          ? stripInlineHtml(node.hl_title)
+          : '';
+
+    const isDraft =
+      String(node.reviewable_state || '').toLowerCase() === 'draft' ||
+      stateStr === 'DRAFT';
+
+    // Keep createdAt and updatedAt distinct so creation timestamps are never
+    // mistaken for PR updates during dismissal resurfacing or cache invalidation.
+    const createdAt = node.created || node.created_at || null;
+    const updatedAt = node.updated_at || node.updatedAt || null;
+
+    items.push({
+      key: parsed.key,
+      owner: parsed.owner,
+      repo: parsed.repo,
+      repoFullName: parsed.repoFullName,
+      number: parsed.number,
+      title: rawTitle.trim() || `PR #${parsed.number}`,
+      url: parsed.canonicalUrl,
+      author: node.author_name || '',
+      baseRefName: null,
+      headRefName: null,
+      headRepoFullName: null,
+      isDraft,
+      reviewDecision: null,
+      ciStatus: null,
+      createdAt,
+      updatedAt,
+      reasons: [reason],
+    });
+  }
+
+  return {
+    valid: true,
+    items,
+    pageCount: Number(bb.page_count) || 1,
+    resultCount: Number(bb.result_count) || items.length,
+    warnLimited: Boolean(bb.warn_limited_results),
+  };
+}
+
+/**
+ * Detect whether a github.com HTML response redirected to a sign-in page.
+ */
+export function detectLoggedOutHtml(html, finalUrl = '') {
+  if (finalUrl) {
+    try {
+      const u = new URL(finalUrl);
+      if (
+        u.pathname === '/login' ||
+        u.pathname.startsWith('/login/') ||
+        u.pathname === '/session'
+      ) {
+        return true;
+      }
+    } catch {
+      // Ignore invalid URL
+    }
+  }
+  if (!html || typeof html !== 'string') return false;
+  const headSlice = html.slice(0, 6000);
+  if (/<title>\s*Sign in to GitHub/i.test(headSlice)) return true;
+  if (html.includes('action="/session"') && html.includes('name="login"')) return true;
+  return false;
+}
+
+/**
+ * Parse CI status rollup from GitHub's `/pull/<n>/checks` JSON payload.
+ */
+export function parseChecksRouteJson(json) {
+  const html = json?.payload?.['pullRequestsChecksRoute.Main']?.value;
+  if (!html || typeof html !== 'string') return null;
+
+  const favMatch = html.match(/data-favicon-override="[^"]*favicon-(success|failure|pending)[^"]*"/i);
+  if (favMatch) {
+    return normalizeCiStatus(favMatch[1]);
+  }
+
+  const summarySlice = html.slice(0, 3000);
+  if (/checks-summary-conclusion[\s\S]{0,400}?octicon-x\b/i.test(summarySlice)) {
+    return 'FAILURE';
+  }
+  if (/checks-summary-conclusion[\s\S]{0,400}?octicon-dot-fill\b/i.test(summarySlice)) {
+    return 'PENDING';
+  }
+  if (/checks-summary-conclusion[\s\S]{0,400}?octicon-check\b/i.test(summarySlice)) {
+    return 'SUCCESS';
+  }
+
+  return null;
+}
+
+/**
+ * Parse review status from GitHub's `/pull/<n>/partials/sidebar` JSON payload.
+ */
+export function parseSidebarPartialJson(json) {
+  const html = json?.payload?.['pullRequestsConversationsRoute.Sidebar']?.value;
+  if (!html || typeof html !== 'string') return null;
+
+  const start = html.indexOf('Reviewers');
+  if (start === -1) return null;
+  const end = html.indexOf('Assignees', start);
+  const revSection = html.slice(start, end > start ? end : start + 14000);
+
+  if (/requested changes/i.test(revSection) || /octicon-file-diff\b/i.test(revSection)) {
+    return 'CHANGES_REQUESTED';
+  }
+  if (/approved these changes/i.test(revSection) || /reviewers-status-icon[\s\S]{0,300}?octicon-check\b/i.test(revSection)) {
+    return 'APPROVED';
+  }
+  if (/Awaiting requested review/i.test(revSection) || /hx_dot-fill-pending-icon/i.test(revSection)) {
+    return 'REVIEW_REQUIRED';
+  }
+  if (/left review comments/i.test(revSection)) {
+    return 'COMMENTED';
+  }
+  return null;
+}
+
+const REASON_PRIORITY = {
+  reviewRequested: 0,
+  authored: 1,
+  assigned: 2,
+};
+
+function bestPriority(reasons) {
+  let best = 99;
+  for (const r of reasons || []) {
+    const p = REASON_PRIORITY[r] ?? 50;
+    if (p < best) best = p;
+  }
+  return best;
+}
+
+/**
+ * Normalize muted PR storage from either legacy string[] or map
+ * { [prKey]: { mutedAt, updatedAtAtMute } }.
+ */
+export function normalizeMutedMap(rawMuted) {
+  if (!rawMuted) return {};
+  if (Array.isArray(rawMuted)) {
+    const map = {};
+    for (const key of rawMuted) {
+      if (typeof key === 'string' && key) {
+        map[key] = { mutedAt: 0, updatedAtAtMute: null };
+      }
+    }
+    return map;
+  }
+  if (typeof rawMuted === 'object') {
+    const map = {};
+    for (const [key, val] of Object.entries(rawMuted)) {
+      if (!key) continue;
+      if (val && typeof val === 'object') {
+        map[key] = {
+          mutedAt: Number(val.mutedAt) || 0,
+          updatedAtAtMute: typeof val.updatedAtAtMute === 'string' ? val.updatedAtAtMute : null,
+        };
+      } else {
+        map[key] = { mutedAt: 0, updatedAtAtMute: null };
+      }
+    }
+    return map;
+  }
+  return {};
+}
+
+export function shouldResurfaceMutedPr(pr, muteEntry, settings) {
+  if (!muteEntry || !settings?.resurfaceDismissedOnUpdate) return false;
+  // Only genuine update timestamps may resurface a dismissed PR (never createdAt).
+  const prUpdatedMs = pr?.updatedAt ? Date.parse(pr.updatedAt) : NaN;
+  if (!Number.isFinite(prUpdatedMs)) return false;
+
+  const baselineMs = muteEntry.updatedAtAtMute
+    ? Date.parse(muteEntry.updatedAtAtMute)
+    : muteEntry.mutedAt;
+  if (!Number.isFinite(baselineMs) || baselineMs <= 0) return false;
+
+  return prUpdatedMs > baselineMs + 5_000;
+}
+
+const STACK_INDEX_RE = /(?:\[(\d+)\s*\/\s*(\d+)\]|\((\d+)\s*\/\s*(\d+)\)|\b(\d+)\s*\/\s*(\d+)\b)/;
+const TICKET_ID_RE = /\b([A-Z]{2,10}-\d+)\b/;
+
+export function parseStackPosition(title) {
+  if (!title || typeof title !== 'string') return null;
+  const match = title.match(STACK_INDEX_RE);
+  if (!match) return null;
+  const index = Number(match[1] || match[3] || match[5]);
+  const total = Number(match[2] || match[4] || match[6]);
+  if (!Number.isFinite(index) || !Number.isFinite(total) || total < 2 || index < 1 || index > total) {
+    return null;
+  }
+  return { index, total };
+}
+
+export function extractTicketId(title) {
+  if (!title || typeof title !== 'string') return null;
+  const match = title.match(TICKET_ID_RE);
+  return match ? match[1] : null;
+}
+
+/**
+ * Group open PRs into collapsible stacks (plus standalone items).
+ * 1. Exact git branch chains (`baseRefName === parent.headRefName` within the
+ *    same base repo, requiring same head repository so unrelated fork branches
+ *    with the same name never collide).
+ * 2. Fallback for session mode: same-repo PRs sharing a ticket prefix
+ *    (e.g. PROJ-123), ordered by `[k/n]` index or PR number ascending.
+ */
+export function groupPrsIntoStacks(prs) {
+  const list = Array.isArray(prs) ? prs : [];
+  if (list.length === 0) return [];
+
+  const indexByKey = new Map(list.map((pr, idx) => [pr.key, idx]));
+  const claimed = new Set();
+  const stackNodes = [];
+
+  const byRepo = new Map();
+  for (const pr of list) {
+    const repoKey = (pr.repoFullName || `${pr.owner}/${pr.repo}`).toLowerCase();
+    if (!byRepo.has(repoKey)) byRepo.set(repoKey, []);
+    byRepo.get(repoKey).push(pr);
+  }
+
+  for (const [repoKey, repoPrs] of byRepo.entries()) {
+    // Only link PRs whose head branch lives in the base repository itself
+    // (or omit headRepoFullName when matching within same repo in tests).
+    const byHead = new Map();
+    for (const pr of repoPrs) {
+      if (!pr.headRefName) continue;
+      const headRepo = pr.headRepoFullName ? pr.headRepoFullName.toLowerCase() : repoKey;
+      if (headRepo !== repoKey) continue;
+      byHead.set(pr.headRefName, pr);
+    }
+    if (byHead.size === 0) continue;
+
+    const parentOf = new Map();
+    const childrenOf = new Map();
+    for (const pr of repoPrs) {
+      const headRepo = pr.headRepoFullName ? pr.headRepoFullName.toLowerCase() : repoKey;
+      if (headRepo !== repoKey) continue;
+      if (pr.baseRefName && byHead.has(pr.baseRefName)) {
+        const parent = byHead.get(pr.baseRefName);
+        if (parent.key !== pr.key) {
+          parentOf.set(pr.key, parent);
+          if (!childrenOf.has(parent.key)) childrenOf.set(parent.key, []);
+          childrenOf.get(parent.key).push(pr);
+        }
+      }
+    }
+
+    const visited = new Set();
+    for (const pr of repoPrs) {
+      if (visited.has(pr.key)) continue;
+      if (!parentOf.has(pr.key) && !childrenOf.has(pr.key)) continue;
+
+      let root = pr;
+      const seenUp = new Set([root.key]);
+      while (parentOf.has(root.key)) {
+        const next = parentOf.get(root.key);
+        if (seenUp.has(next.key)) break;
+        seenUp.add(next.key);
+        root = next;
+      }
+
+      const ordered = [];
+      const queue = [root];
+      while (queue.length > 0) {
+        const cur = queue.shift();
+        if (visited.has(cur.key)) continue;
+        visited.add(cur.key);
+        ordered.push(cur);
+        const kids = (childrenOf.get(cur.key) || []).sort((a, b) => a.number - b.number);
+        for (const kid of kids) queue.push(kid);
+      }
+
+      if (ordered.length >= 2) {
+        for (const item of ordered) claimed.add(item.key);
+        const ticket = ordered.map((p) => extractTicketId(p.title)).find(Boolean);
+        const label = ticket || ordered[0].headRefName || `Stack #${ordered[0].number}`;
+        const minOrder = Math.min(...ordered.map((p) => indexByKey.get(p.key) ?? 9999));
+        stackNodes.push({
+          kind: 'stack',
+          id: `stack:branch:${repoKey}:${ordered[0].key}`,
+          repoFullName: ordered[0].repoFullName,
+          label,
+          detection: 'branch',
+          sortRank: minOrder,
+          prs: ordered,
+        });
+      }
+    }
+  }
+
+  // Pass 2: Same-repo ticket-ID grouping (e.g. multiple PROJ-123 PRs)
+  const byRepoTicket = new Map();
+  for (const pr of list) {
+    if (claimed.has(pr.key)) continue;
+    const ticket = extractTicketId(pr.title);
+    if (!ticket) continue;
+    const repoKey = (pr.repoFullName || `${pr.owner}/${pr.repo}`).toLowerCase();
+    const groupKey = `${repoKey}::${ticket}`;
+    if (!byRepoTicket.has(groupKey)) byRepoTicket.set(groupKey, { repoKey, ticket, prs: [] });
+    byRepoTicket.get(groupKey).prs.push(pr);
+  }
+
+  for (const { repoKey, ticket, prs: groupPrs } of byRepoTicket.values()) {
+    if (groupPrs.length < 2) continue;
+    const ordered = [...groupPrs].sort((a, b) => {
+      const pa = parseStackPosition(a.title);
+      const pb = parseStackPosition(b.title);
+      if (pa && pb && pa.index !== pb.index) return pa.index - pb.index;
+      return a.number - b.number;
+    });
+    for (const item of ordered) claimed.add(item.key);
+    const minOrder = Math.min(...ordered.map((p) => indexByKey.get(p.key) ?? 9999));
+    stackNodes.push({
+      kind: 'stack',
+      id: `stack:ticket:${repoKey}:${ticket}`,
+      repoFullName: ordered[0].repoFullName,
+      label: ticket,
+      detection: 'ticket',
+      sortRank: minOrder,
+      prs: ordered,
+    });
+  }
+
+  const items = [...stackNodes];
+  for (const pr of list) {
+    if (claimed.has(pr.key)) continue;
+    items.push({
+      kind: 'single',
+      id: pr.key,
+      sortRank: indexByKey.get(pr.key) ?? 9999,
+      pr,
+    });
+  }
+
+  items.sort((a, b) => a.sortRank - b.sortRank);
+  return items;
+}
+
+export function orderPrsWithStacks(prs) {
+  const nodes = groupPrsIntoStacks(prs);
+  const flat = [];
+  for (const node of nodes) {
+    if (node.kind === 'stack') {
+      flat.push(...node.prs);
+    } else {
+      flat.push(node.pr);
+    }
+  }
+  return flat;
+}
+
+/**
+ * Merge PRs across category buckets into a single deduplicated, sorted list.
+ */
+export function mergePrBuckets(buckets, settings) {
+  const s = { ...DEFAULT_SETTINGS, ...settings };
+  const byKey = new Map();
+
+  for (const [reason, list] of Object.entries(buckets || {})) {
+    if (!Array.isArray(list)) continue;
+    for (const pr of list) {
+      if (!pr || !pr.key) continue;
+      const existing = byKey.get(pr.key);
+      if (!existing) {
+        const reasons =
+          Array.isArray(pr.reasons) && pr.reasons.length > 0
+            ? [...new Set(pr.reasons)]
+            : [reason];
+        byKey.set(pr.key, { ...pr, reasons });
+      } else {
+        const mergedReasons = new Set([...existing.reasons, ...(pr.reasons || [reason])]);
+        existing.reasons = [...mergedReasons].sort(
+          (a, b) => (REASON_PRIORITY[a] ?? 50) - (REASON_PRIORITY[b] ?? 50)
+        );
+        existing.isDraft = existing.isDraft || Boolean(pr.isDraft);
+        existing.reviewDecision = existing.reviewDecision || pr.reviewDecision || null;
+        existing.ciStatus = existing.ciStatus || pr.ciStatus || null;
+        existing.author = existing.author || pr.author || '';
+        existing.baseRefName = existing.baseRefName || pr.baseRefName || null;
+        existing.headRefName = existing.headRefName || pr.headRefName || null;
+        existing.headRepoFullName = existing.headRepoFullName || pr.headRepoFullName || null;
+        existing.updatedAt = existing.updatedAt || pr.updatedAt || null;
+        existing.createdAt = existing.createdAt || pr.createdAt || null;
+        if (
+          (!existing.title || existing.title === `PR #${existing.number}`) &&
+          pr.title
+        ) {
+          existing.title = pr.title;
+        }
+      }
+    }
+  }
+
+  const merged = [...byKey.values()].filter((pr) => {
+    if (!s.includeDrafts && pr.isDraft) return false;
+    return true;
+  });
+
+  merged.sort((a, b) => {
+    if (s.sortOrder !== 'updated') {
+      const pa = bestPriority(a.reasons);
+      const pb = bestPriority(b.reasons);
+      if (pa !== pb) return pa - pb;
+    }
+    const ta = Date.parse(a.updatedAt || a.createdAt || '') || 0;
+    const tb = Date.parse(b.updatedAt || b.createdAt || '') || 0;
+    if (tb !== ta) return tb - ta;
+    return a.key.localeCompare(b.key);
+  });
+
+  return merged;
+}
+
+/**
+ * Derive active and dismissed PR lists from one fetched collection and current
+ * settings + dismissal map.
+ */
+export function derivePrViews(allPrs, settings, rawMuted = {}) {
+  const s = { ...DEFAULT_SETTINGS, ...settings };
+  const mutedMap = normalizeMutedMap(rawMuted);
+  const activeRaw = [];
+  const mutedPrs = [];
+  const resurfacedKeys = [];
+
+  for (const pr of allPrs || []) {
+    if (!s.includeDrafts && pr.isDraft) continue;
+    const muteEntry = mutedMap[pr.key];
+    if (muteEntry) {
+      if (shouldResurfaceMutedPr(pr, muteEntry, s)) {
+        resurfacedKeys.push(pr.key);
+        activeRaw.push({ ...pr, muted: false });
+      } else {
+        mutedPrs.push({ ...pr, muted: true });
+      }
+    } else {
+      activeRaw.push({ ...pr, muted: false });
+    }
+  }
+
+  const activePrs = s.groupStackedPrs ? orderPrsWithStacks(activeRaw) : activeRaw;
+  return { activePrs, mutedPrs, resurfacedKeys };
+}
+
+/**
+ * Convenience helper for merging buckets and applying dismissal/stack rules.
+ */
+export function mergeAndFilterPrs(buckets, settings, rawMuted = {}) {
+  const allPrs = mergePrBuckets(buckets, settings);
+  const { activePrs, mutedPrs, resurfacedKeys } = derivePrViews(allPrs, settings, rawMuted);
+  return { activePrs, mutedPrs, allPrs, resurfacedKeys };
+}

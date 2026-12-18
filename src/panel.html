@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Pull Requests</title>
+  <link rel="stylesheet" href="panel.css" />
+</head>
+<body>
+  <div class="app">
+    <header class="header">
+      <div class="header-left">
+        <span id="statusDot" class="status-dot" title="Status"></span>
+        <h1>Pull Requests</h1>
+        <span id="syncSubtitle" class="header-meta"></span>
+      </div>
+      <div class="header-actions">
+        <button id="syncBtn" class="icon-btn" title="Refresh" aria-label="Refresh">
+          <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+            <path d="M3 3v5h5" />
+            <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
+            <path d="M16 16h5v5" />
+          </svg>
+        </button>
+        <button id="settingsBtn" class="icon-btn" title="Settings" aria-label="Settings">
+          <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3" />
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <div id="alertBanner" class="alert-banner hidden">
+      <div class="alert-text" id="alertText"></div>
+      <div class="alert-actions" id="alertActions"></div>
+    </div>
+
+    <!-- MAIN PR LIST VIEW -->
+    <main id="listView" class="view">
+      <div class="toolbar">
+        <div class="filter-pills" id="filterPills">
+          <button class="pill active" data-filter="all">All <span class="pill-count" id="countAll">0</span></button>
+          <button class="pill" data-filter="reviewRequested">Review <span class="pill-count" id="countReview">0</span></button>
+          <button class="pill" data-filter="authored">Mine <span class="pill-count" id="countAuthored">0</span></button>
+          <button class="pill hidden" id="pillAssigned" data-filter="assigned">Assigned <span class="pill-count" id="countAssigned">0</span></button>
+        </div>
+      </div>
+
+      <div id="prList" class="pr-list"></div>
+
+      <div id="emptyState" class="empty-state hidden">
+        <div class="empty-title">All clear</div>
+        <p class="empty-desc">No open pull requests match your filters.</p>
+        <a class="ghost-link" href="https://github.com/pulls" target="_blank" rel="noreferrer">Open GitHub ↗</a>
+      </div>
+
+      <div id="mutedFooter" class="muted-footer hidden">
+        <button id="toggleMutedBtn" class="text-btn"></button>
+        <button id="clearMutedBtn" class="text-btn subtle">Restore all</button>
+      </div>
+      <div id="mutedList" class="pr-list muted-list hidden"></div>
+    </main>
+
+    <!-- SETTINGS VIEW -->
+    <form id="settingsView" class="view settings-view hidden" novalidate>
+      <div class="settings-body">
+        <div class="settings-section">
+          <h2>Pull Request Filters</h2>
+          <label class="setting-row">
+            <span>Live syncing enabled</span>
+            <input type="checkbox" id="optEnabled" />
+          </label>
+          <label class="setting-row">
+            <span>Authored by me</span>
+            <input type="checkbox" id="optAuthored" />
+          </label>
+          <label class="setting-row">
+            <span>Review requested from me</span>
+            <input type="checkbox" id="optReviewRequested" />
+          </label>
+          <label class="setting-row">
+            <span>Assigned to me</span>
+            <input type="checkbox" id="optAssigned" />
+          </label>
+          <label class="setting-row">
+            <span>Include draft PRs</span>
+            <input type="checkbox" id="optDrafts" />
+          </label>
+          <div class="setting-field">
+            <label for="optExtraQuery">Additional GitHub qualifiers (applied to each category)</label>
+            <input type="text" id="optExtraQuery" placeholder="e.g. org:acme -repo:acme/docs" />
+            <div id="extraQueryError" class="field-error hidden"></div>
+            <div id="queryPreview" class="query-preview"></div>
+          </div>
+        </div>
+
+        <div class="settings-section">
+          <h2>Sidebar</h2>
+          <label class="setting-row">
+            <span>Group stacked PRs (collapsible)</span>
+            <input type="checkbox" id="optGroupStacks" />
+          </label>
+          <label class="setting-row">
+            <span>Re-open hidden PR if updated</span>
+            <input type="checkbox" id="optResurfaceDismissed" />
+          </label>
+          <label class="setting-row">
+            <span>Show badge count on toolbar icon</span>
+            <input type="checkbox" id="optShowBadge" />
+          </label>
+          <div class="setting-grid">
+            <div class="setting-field">
+              <label for="optSyncInterval">Sync every</label>
+              <select id="optSyncInterval">
+                <option value="1">1 min</option>
+                <option value="2">2 min</option>
+                <option value="5">5 min</option>
+                <option value="10">10 min</option>
+                <option value="15">15 min</option>
+              </select>
+            </div>
+            <div class="setting-field">
+              <label for="optSortOrder">Order</label>
+              <select id="optSortOrder">
+                <option value="priority">Reviews first</option>
+                <option value="updated">Recently updated</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        <div class="settings-section">
+          <h2>GitHub Connection</h2>
+          <p class="hint" id="connectionHint">
+            Uses your signed-in Chrome GitHub session by default. Optionally add a Personal Access
+            Token (fine-grained read-only <code>Pull requests</code> + <code>Commit statuses</code>,
+            or classic <code>repo</code> scope for private orgs) for faster GraphQL sync and exact
+            git branch-chain stacks.
+          </p>
+          <div id="tokenSavedState" class="token-saved-state hidden"></div>
+          <div class="token-row">
+            <input type="password" id="optToken" placeholder="Paste new token (ghp_… or github_pat_…)" autocomplete="off" />
+            <button type="button" id="testTokenBtn" class="btn-secondary">Test</button>
+            <button type="button" id="saveTokenBtn" class="btn-secondary">Use</button>
+          </div>
+          <div id="tokenStatus" class="token-status"></div>
+          <div class="token-links">
+            <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noreferrer">Create token ↗</a>
+            <button type="button" id="clearTokenBtn" class="text-btn subtle hidden">Remove token</button>
+          </div>
+        </div>
+
+        <div id="syncDebugLine" class="debug-line hidden"></div>
+      </div>
+
+      <div id="settingsError" class="field-error settings-error hidden"></div>
+      <div class="settings-footer">
+        <button type="button" id="cancelSettingsBtn" class="btn-secondary">Back</button>
+        <button type="submit" id="saveSettingsBtn" class="btn-primary">Save &amp; Sync</button>
+      </div>
+    </form>
+  </div>
+  <script type="module" src="panel.js"></script>
+</body>
+</html>

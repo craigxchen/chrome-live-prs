@@ -1,0 +1,806 @@
+import {
+  buildGitHubSearchQueries,
+  DEFAULT_SETTINGS,
+  groupPrsIntoStacks,
+  validateExtraQuery,
+} from './pr-utils.js';
+
+const CHECKBOX_BINDINGS = [
+  ['optEnabled', 'enabled'],
+  ['optAuthored', 'includeAuthored'],
+  ['optReviewRequested', 'includeReviewRequested'],
+  ['optAssigned', 'includeAssigned'],
+  ['optDrafts', 'includeDrafts'],
+  ['optGroupStacks', 'groupStackedPrs'],
+  ['optResurfaceDismissed', 'resurfaceDismissedOnUpdate'],
+  ['optShowBadge', 'showBadge'],
+];
+
+const COLLAPSED_STORAGE_KEY = 'collapsedStackIds';
+
+const PR_ICON_SVG = `<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M1.5 3.25a2.25 2.25 0 1 1 3 2.122v5.256a2.251 2.251 0 1 1-1.5 0V5.372A2.25 2.25 0 0 1 1.5 3.25Zm5.677-.177L9.573.677A.25.25 0 0 1 10 .854V2.5h1A2.5 2.5 0 0 1 13.5 5v5.628a2.251 2.251 0 1 1-1.5 0V5a1 1 0 0 0-1-1h-1v1.646a.25.25 0 0 1-.427.177L7.177 3.427a.25.25 0 0 1 0-.354ZM3.75 2.5a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Zm0 9.5a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Zm8.25.75a.75.75 0 1 0 1.5 0 .75.75 0 0 0-1.5 0Z"/></svg>`;
+const DRAFT_ICON_SVG = `<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M3.25 1A2.25 2.25 0 0 1 4 5.372v5.256a2.251 2.251 0 1 1-1.5 0V5.372A2.251 2.251 0 0 1 3.25 1Zm9.5 14a2.25 2.25 0 1 1 0-4.5 2.25 2.25 0 0 1 0 4.5ZM2.5 3.25a.75.75 0 1 0 1.5 0 .75.75 0 0 0-1.5 0ZM3.25 12a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Zm9.5 0a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5ZM14 7.5a1.25 1.25 0 1 1-2.5 0 1.25 1.25 0 0 1 2.5 0Zm0-4.25a1.25 1.25 0 1 1-2.5 0 1.25 1.25 0 0 1 2.5 0Z"/></svg>`;
+const CI_OK_SVG = `<svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M13.78 4.22a.75.75 0 0 1 0 1.06l-7.25 7.25a.75.75 0 0 1-1.06 0L2.22 9.28a.751.751 0 0 1 .018-1.042.751.751 0 0 1 1.042-.018L6 10.94l6.72-6.72a.75.75 0 0 1 1.06 0Z"/></svg>`;
+const CI_FAIL_SVG = `<svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.749.749 0 0 1 1.275.326.749.749 0 0 1-.215.734L9.06 8l3.22 3.22a.749.749 0 0 1-.326 1.275.749.749 0 0 1-.734-.215L8 9.06l-3.22 3.22a.751.751 0 0 1-1.042-.018.751.751 0 0 1-.018-1.042L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z"/></svg>`;
+const CI_PENDING_SVG = `<svg width="10" height="10" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><circle cx="8" cy="8" r="5"/></svg>`;
+const APPROVED_SVG = `<svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 16A8 8 0 1 1 8 0a8 8 0 0 1 0 16Zm3.78-9.72a.751.751 0 0 0-.018-1.042.751.751 0 0 0-1.042-.018L6.75 9.19 5.28 7.72a.751.751 0 0 0-1.042.018.751.751 0 0 0-.018 1.042l2 2a.75.75 0 0 0 1.06 0Z"/></svg>`;
+const CHANGES_SVG = `<svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 16A8 8 0 1 1 8 0a8 8 0 0 1 0 16ZM8 4a.75.75 0 0 0-.75.75v3.5a.75.75 0 0 0 1.5 0v-3.5A.75.75 0 0 0 8 4Zm0 8a1 1 0 1 0 0-2 1 1 0 0 0 0 2Z"/></svg>`;
+
+let currentSettings = { ...DEFAULT_SETTINGS };
+let currentHasToken = false;
+let currentState = {};
+let currentFilter = 'all';
+let showingSettings = false;
+let showingMuted = false;
+let collapsedStacks = new Set();
+
+const el = (id) => document.getElementById(id);
+
+function send(msg) {
+  return chrome.runtime.sendMessage(msg);
+}
+
+function formatRelativeTime(isoOrMs) {
+  if (!isoOrMs) return '';
+  const ts = typeof isoOrMs === 'number' ? isoOrMs : Date.parse(isoOrMs);
+  if (!Number.isFinite(ts)) return '';
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 15) return 'now';
+  if (diffSec < 60) return `${diffSec}s`;
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h`;
+  const diffDays = Math.floor(diffHr / 24);
+  return `${diffDays}d`;
+}
+
+function shortRepoName(repoFullName) {
+  if (!repoFullName) return '';
+  const parts = repoFullName.split('/');
+  return parts[parts.length - 1] || repoFullName;
+}
+
+function buildStatusTooltip(pr) {
+  const parts = [`${pr.repoFullName} #${pr.number}`];
+  if (pr.author) parts.push(`by @${pr.author}`);
+  if (pr.isDraft) parts.push('Draft');
+  if (pr.reviewDecision === 'APPROVED') parts.push('Approved');
+  else if (pr.reviewDecision === 'CHANGES_REQUESTED') parts.push('Changes requested');
+  else if (pr.reviewDecision === 'REVIEW_REQUIRED') parts.push('Review pending');
+  if (pr.ciStatus === 'SUCCESS') parts.push('CI passing');
+  else if (pr.ciStatus === 'FAILURE') parts.push('CI failing');
+  else if (pr.ciStatus === 'PENDING') parts.push('CI running');
+  return `${parts.join(' · ')}\n${pr.title}`;
+}
+
+function createPrRow(pr, { isMuted = false, stackPos = null, openSet, activePrKey } = {}) {
+  const isOpen = Boolean(openSet?.has(pr.key));
+  const isActive = activePrKey === pr.key;
+
+  const row = document.createElement('div');
+  row.className = `pr-item${isActive ? ' is-active' : ''}`;
+  row.setAttribute('role', 'button');
+  row.tabIndex = 0;
+  row.title = buildStatusTooltip(pr);
+
+  const openPr = async (background = false) => {
+    await send({ type: 'OPEN_OR_FOCUS_PR', key: pr.key, background });
+  };
+
+  row.addEventListener('click', (e) => {
+    openPr(Boolean(e.metaKey || e.ctrlKey));
+  });
+  row.addEventListener('auxclick', (e) => {
+    if (e.button === 1) {
+      e.preventDefault();
+      openPr(true);
+    }
+  });
+  row.addEventListener('keydown', (e) => {
+    if (e.target !== row) return;
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      openPr(Boolean(e.metaKey || e.ctrlKey));
+    }
+  });
+
+  // Calm single leading PR state icon
+  const iconWrap = document.createElement('span');
+  iconWrap.className = 'pr-state-icon';
+  if (pr.isDraft) {
+    iconWrap.classList.add('draft');
+    iconWrap.innerHTML = DRAFT_ICON_SVG;
+  } else {
+    if (pr.reviewDecision === 'CHANGES_REQUESTED') iconWrap.classList.add('changes');
+    else if (pr.reasons?.includes('reviewRequested')) iconWrap.classList.add('review-me');
+    else if (pr.reviewDecision === 'APPROVED') iconWrap.classList.add('approved');
+    iconWrap.innerHTML = PR_ICON_SVG;
+  }
+
+  const main = document.createElement('div');
+  main.className = 'pr-main';
+
+  const titleRow = document.createElement('div');
+  titleRow.className = 'pr-title-row';
+
+  const title = document.createElement('div');
+  title.className = 'pr-title';
+  title.textContent = pr.title;
+
+  // Quiet inline status indicators on the right (swaps to Hide button on hover)
+  const right = document.createElement('div');
+  right.className = 'pr-right';
+
+  const indicators = document.createElement('div');
+  indicators.className = 'status-indicators';
+
+  if (pr.reviewDecision === 'APPROVED') {
+    const rev = document.createElement('span');
+    rev.className = 'rev-icon approved';
+    rev.title = 'Approved';
+    rev.innerHTML = APPROVED_SVG;
+    indicators.appendChild(rev);
+  } else if (pr.reviewDecision === 'CHANGES_REQUESTED') {
+    const rev = document.createElement('span');
+    rev.className = 'rev-icon changes';
+    rev.title = 'Changes requested';
+    rev.innerHTML = CHANGES_SVG;
+    indicators.appendChild(rev);
+  }
+
+  if (pr.ciStatus === 'SUCCESS') {
+    const ci = document.createElement('span');
+    ci.className = 'ci-icon ok';
+    ci.title = 'Checks passing';
+    ci.innerHTML = CI_OK_SVG;
+    indicators.appendChild(ci);
+  } else if (pr.ciStatus === 'FAILURE') {
+    const ci = document.createElement('span');
+    ci.className = 'ci-icon fail';
+    ci.title = 'Checks failing';
+    ci.innerHTML = CI_FAIL_SVG;
+    indicators.appendChild(ci);
+  } else if (pr.ciStatus === 'PENDING') {
+    const ci = document.createElement('span');
+    ci.className = 'ci-icon pending';
+    ci.title = 'Checks running';
+    ci.innerHTML = CI_PENDING_SVG;
+    indicators.appendChild(ci);
+  }
+
+  const muteBtn = document.createElement('button');
+  muteBtn.type = 'button';
+  muteBtn.className = 'pr-mute-btn';
+  muteBtn.title = isMuted ? 'Restore PR' : 'Hide PR';
+  muteBtn.innerHTML = isMuted
+    ? `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>`
+    : `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"/><path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61"/><line x1="2" x2="22" y1="2" y2="22"/></svg>`;
+
+  muteBtn.addEventListener('click', async (e) => {
+    e.stopPropagation();
+    const res = await send({ type: 'TOGGLE_MUTE_PR', key: pr.key });
+    applyPayload(res);
+  });
+
+  if (indicators.children.length > 0) {
+    right.appendChild(indicators);
+  }
+  right.appendChild(muteBtn);
+
+  titleRow.append(title, right);
+  main.appendChild(titleRow);
+
+  // Quiet single-line metadata: [dot] [1/3 ·] repo #42 · @author · 2d [· Draft]
+  const meta = document.createElement('div');
+  meta.className = 'pr-meta';
+  if (isOpen) {
+    const dot = document.createElement('span');
+    dot.className = 'open-dot';
+    dot.title = 'Open in a tab';
+    meta.appendChild(dot);
+  }
+
+  const metaText = document.createElement('span');
+  metaText.className = 'pr-meta-text';
+
+  const parts = [];
+  if (stackPos) parts.push(stackPos);
+  parts.push(`${shortRepoName(pr.repoFullName)} #${pr.number}`);
+  if (pr.author) parts.push(`@${pr.author}`);
+  const displayTime = pr.updatedAt || pr.createdAt;
+  if (displayTime) parts.push(formatRelativeTime(displayTime));
+  if (pr.isDraft) parts.push('Draft');
+
+  parts.forEach((part, i) => {
+    if (i > 0) {
+      metaText.appendChild(document.createTextNode(' · '));
+    }
+    if (part.startsWith('@')) {
+      const a = document.createElement('span');
+      a.className = 'pr-author';
+      a.textContent = part;
+      metaText.appendChild(a);
+    } else if (stackPos && i === 0) {
+      const p = document.createElement('span');
+      p.className = 'stack-pos';
+      p.textContent = part;
+      metaText.appendChild(p);
+    } else {
+      metaText.appendChild(document.createTextNode(part));
+    }
+  });
+
+  meta.appendChild(metaText);
+  main.appendChild(meta);
+
+  row.append(iconWrap, main);
+  return row;
+}
+
+async function toggleStackCollapsed(stackId) {
+  if (collapsedStacks.has(stackId)) {
+    collapsedStacks.delete(stackId);
+  } else {
+    collapsedStacks.add(stackId);
+  }
+  try {
+    await chrome.storage.local.set({ [COLLAPSED_STORAGE_KEY]: [...collapsedStacks] });
+  } catch {
+    // Ignore
+  }
+  renderList();
+}
+
+function createStackFolder(stackNode, { openSet, activePrKey }) {
+  const wrapper = document.createElement('div');
+  const isCollapsed = collapsedStacks.has(stackNode.id);
+  wrapper.className = `stack-group${isCollapsed ? ' collapsed' : ''}`;
+
+  const header = document.createElement('button');
+  header.type = 'button';
+  header.className = 'stack-header';
+  header.setAttribute('aria-expanded', String(!isCollapsed));
+  header.addEventListener('click', () => toggleStackCollapsed(stackNode.id));
+
+  const left = document.createElement('div');
+  left.className = 'stack-header-left';
+
+  const chev = document.createElement('span');
+  chev.className = 'stack-chevron';
+  chev.innerHTML = `<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>`;
+
+  const label = document.createElement('span');
+  label.className = 'stack-label';
+  label.textContent = stackNode.label;
+
+  const repo = document.createElement('span');
+  repo.className = 'stack-repo';
+  repo.textContent = shortRepoName(stackNode.repoFullName);
+
+  left.append(chev, label, repo);
+
+  const right = document.createElement('div');
+  right.className = 'stack-header-right';
+
+  const hasFail = stackNode.prs.some((p) => p.ciStatus === 'FAILURE');
+  const hasPendingCi = stackNode.prs.some((p) => p.ciStatus === 'PENDING');
+  const allCiPass = stackNode.prs.every((p) => p.ciStatus === 'SUCCESS');
+
+  if (hasFail) {
+    const ci = document.createElement('span');
+    ci.className = 'ci-icon fail';
+    ci.title = 'Some checks failing';
+    ci.innerHTML = CI_FAIL_SVG;
+    right.appendChild(ci);
+  } else if (hasPendingCi) {
+    const ci = document.createElement('span');
+    ci.className = 'ci-icon pending';
+    ci.title = 'Checks running';
+    ci.innerHTML = CI_PENDING_SVG;
+    right.appendChild(ci);
+  } else if (allCiPass) {
+    const ci = document.createElement('span');
+    ci.className = 'ci-icon ok';
+    ci.title = 'All checks passing';
+    ci.innerHTML = CI_OK_SVG;
+    right.appendChild(ci);
+  }
+
+  const count = document.createElement('span');
+  count.className = 'stack-count';
+  count.textContent = String(stackNode.prs.length);
+  right.appendChild(count);
+
+  header.append(left, right);
+
+  const children = document.createElement('div');
+  children.className = 'stack-children';
+  const total = stackNode.prs.length;
+  stackNode.prs.forEach((pr, idx) => {
+    children.appendChild(
+      createPrRow(pr, { stackPos: `${idx + 1}/${total}`, openSet, activePrKey })
+    );
+  });
+
+  wrapper.append(header, children);
+  return wrapper;
+}
+
+function renderHeader() {
+  const dot = el('statusDot');
+  const subtitle = el('syncSubtitle');
+  const syncBtn = el('syncBtn');
+
+  dot.className = 'status-dot';
+  if (currentState.syncing) {
+    dot.classList.add('syncing');
+    syncBtn.classList.add('spinning');
+  } else {
+    syncBtn.classList.remove('spinning');
+    if (!currentSettings.enabled) {
+      dot.classList.add('paused');
+    } else if (currentState.error) {
+      dot.classList.add('error');
+    }
+  }
+
+  if (!currentSettings.enabled) {
+    subtitle.textContent = 'Paused';
+  } else if (currentState.syncing) {
+    subtitle.textContent = 'Syncing…';
+  } else if (currentState.lastSyncedAt) {
+    subtitle.textContent = formatRelativeTime(currentState.lastSyncedAt);
+  } else {
+    subtitle.textContent = '';
+  }
+}
+
+function renderAlert() {
+  const banner = el('alertBanner');
+  const text = el('alertText');
+  const actions = el('alertActions');
+
+  if (!currentState.error && !currentState.truncated) {
+    banner.classList.add('hidden');
+    return;
+  }
+
+  banner.classList.remove('hidden');
+  actions.innerHTML = '';
+
+  if (currentState.error) {
+    text.textContent = currentState.error;
+  } else if (currentState.truncated) {
+    text.textContent =
+      'GitHub returned more PRs than the page limit. Narrow your filter or add a PAT to load more.';
+  }
+
+  if (currentState.errorCode === 'NOT_LOGGED_IN') {
+    const loginBtn = document.createElement('button');
+    loginBtn.className = 'btn-primary';
+    loginBtn.textContent = 'Sign in on GitHub ↗';
+    loginBtn.addEventListener('click', () => {
+      chrome.tabs.create({ url: 'https://github.com/login' });
+    });
+    const patBtn = document.createElement('button');
+    patBtn.className = 'btn-secondary';
+    patBtn.textContent = 'Add Token';
+    patBtn.addEventListener('click', () => {
+      setView(true);
+      el('optToken').focus();
+    });
+    actions.append(loginBtn, patBtn);
+  } else if (
+    currentState.errorCode === 'INVALID_TOKEN' ||
+    currentState.errorCode === 'INVALID_QUERY'
+  ) {
+    const fixBtn = document.createElement('button');
+    fixBtn.className = 'btn-secondary';
+    fixBtn.textContent =
+      currentState.errorCode === 'INVALID_QUERY' ? 'Edit Filter' : 'Update Token';
+    fixBtn.addEventListener('click', () => {
+      setView(true);
+      el(currentState.errorCode === 'INVALID_QUERY' ? 'optExtraQuery' : 'optToken').focus();
+    });
+    actions.appendChild(fixBtn);
+  }
+}
+
+function renderList() {
+  const prs = Array.isArray(currentState.prs) ? currentState.prs : [];
+  const mutedPrs = Array.isArray(currentState.mutedPrs) ? currentState.mutedPrs : [];
+  const openSet = new Set(currentState.openPrKeys || []);
+  const activePrKey = currentState.activePrKey || null;
+
+  el('countAll').textContent = String(prs.length);
+  el('countReview').textContent = String(
+    prs.filter((p) => p.reasons?.includes('reviewRequested')).length
+  );
+  el('countAuthored').textContent = String(
+    prs.filter((p) => p.reasons?.includes('authored')).length
+  );
+  const assignedCount = prs.filter((p) => p.reasons?.includes('assigned')).length;
+  el('countAssigned').textContent = String(assignedCount);
+
+  const showAssignedPill = Boolean(currentSettings.includeAssigned || assignedCount > 0);
+  el('pillAssigned').classList.toggle('hidden', !showAssignedPill);
+  if (!showAssignedPill && currentFilter === 'assigned') {
+    currentFilter = 'all';
+    el('filterPills').querySelectorAll('.pill').forEach((p) => {
+      p.classList.toggle('active', p.dataset.filter === 'all');
+    });
+  }
+
+  const filtered = prs.filter((pr) => {
+    if (currentFilter === 'all') return true;
+    return pr.reasons?.includes(currentFilter);
+  });
+
+  const listEl = el('prList');
+  const emptyEl = el('emptyState');
+  listEl.innerHTML = '';
+
+  if (filtered.length === 0) {
+    emptyEl.classList.remove('hidden');
+  } else {
+    emptyEl.classList.add('hidden');
+    if (currentSettings.groupStackedPrs) {
+      const grouped = groupPrsIntoStacks(filtered);
+      for (const node of grouped) {
+        if (node.kind === 'stack') {
+          listEl.appendChild(createStackFolder(node, { openSet, activePrKey }));
+        } else {
+          listEl.appendChild(createPrRow(node.pr, { openSet, activePrKey }));
+        }
+      }
+    } else {
+      for (const pr of filtered) {
+        listEl.appendChild(createPrRow(pr, { openSet, activePrKey }));
+      }
+    }
+  }
+
+  const mutedFooter = el('mutedFooter');
+  const mutedListEl = el('mutedList');
+  if (mutedPrs.length > 0) {
+    mutedFooter.classList.remove('hidden');
+    el('toggleMutedBtn').textContent = showingMuted
+      ? `Hide ${mutedPrs.length} muted`
+      : `${mutedPrs.length} hidden`;
+    mutedListEl.innerHTML = '';
+    if (showingMuted) {
+      mutedListEl.classList.remove('hidden');
+      for (const pr of mutedPrs) {
+        mutedListEl.appendChild(
+          createPrRow(pr, { isMuted: true, openSet, activePrKey })
+        );
+      }
+    } else {
+      mutedListEl.classList.add('hidden');
+    }
+  } else {
+    mutedFooter.classList.add('hidden');
+    mutedListEl.classList.add('hidden');
+  }
+}
+
+function readSettingsFromForm() {
+  const patch = {
+    extraQuery: el('optExtraQuery').value.trim(),
+    syncIntervalMinutes: Number(el('optSyncInterval').value) || 2,
+    sortOrder: el('optSortOrder').value || 'priority',
+  };
+  for (const [domId, settingKey] of CHECKBOX_BINDINGS) {
+    patch[settingKey] = el(domId).checked;
+  }
+  return patch;
+}
+
+function updateQueryPreview() {
+  const draftSettings = readSettingsFromForm();
+  const validation = validateExtraQuery(draftSettings.extraQuery);
+  const errEl = el('extraQueryError');
+  const previewEl = el('queryPreview');
+
+  if (!validation.ok) {
+    errEl.textContent = validation.error;
+    errEl.classList.remove('hidden');
+    previewEl.classList.add('hidden');
+    return;
+  }
+
+  errEl.classList.add('hidden');
+  const queries = buildGitHubSearchQueries(draftSettings, {
+    identityLogin: currentHasToken ? null : currentState.viewerLogin,
+  });
+
+  if (queries.length === 0) {
+    previewEl.innerHTML = '';
+    const msg = document.createElement('span');
+    msg.textContent = 'Select at least one category above.';
+    previewEl.appendChild(msg);
+    previewEl.classList.remove('hidden');
+    return;
+  }
+
+  previewEl.innerHTML = '';
+  const sample = queries[0];
+  const code = document.createElement('code');
+  code.textContent = sample.query;
+  const link = document.createElement('a');
+  link.href = `https://github.com/search?type=pullrequests&q=${encodeURIComponent(sample.query)}`;
+  link.target = '_blank';
+  link.rel = 'noreferrer';
+  link.textContent = `Test "${sample.reason}" query on GitHub ↗`;
+  previewEl.append(code, link);
+  previewEl.classList.remove('hidden');
+}
+
+function populateSettingsForm() {
+  for (const [domId, settingKey] of CHECKBOX_BINDINGS) {
+    el(domId).checked = Boolean(currentSettings[settingKey]);
+  }
+  el('optExtraQuery').value = currentSettings.extraQuery || '';
+  el('optSyncInterval').value = String(currentSettings.syncIntervalMinutes || 2);
+  el('optSortOrder').value = currentSettings.sortOrder || 'priority';
+
+  el('optToken').value = '';
+  el('tokenStatus').textContent = '';
+  el('tokenStatus').className = 'token-status';
+  el('settingsError').classList.add('hidden');
+
+  const savedBanner = el('tokenSavedState');
+  const clearTokenBtn = el('clearTokenBtn');
+  if (currentHasToken) {
+    savedBanner.textContent = currentState.viewerLogin
+      ? `✓ Connected as @${currentState.viewerLogin} (GraphQL PAT)`
+      : '✓ PAT saved (GraphQL API active)';
+    savedBanner.classList.remove('hidden');
+    clearTokenBtn.classList.remove('hidden');
+  } else {
+    savedBanner.classList.add('hidden');
+    clearTokenBtn.classList.add('hidden');
+  }
+
+  const debugEl = el('syncDebugLine');
+  const dbg = currentState.syncDebug;
+  if (dbg && Object.keys(dbg).length > 0) {
+    const modeLabel = currentHasToken ? 'PAT' : 'Session';
+    const userLabel = currentState.viewerLogin ? `@${currentState.viewerLogin} · ` : '';
+    debugEl.textContent =
+      `${userLabel}${modeLabel} · ` +
+      Object.entries(dbg)
+        .map(([k, v]) => `${k}: ${v}`)
+        .join(' · ');
+    debugEl.classList.remove('hidden');
+  } else {
+    debugEl.classList.add('hidden');
+  }
+
+  updateQueryPreview();
+}
+
+function setView(showSettings) {
+  showingSettings = showSettings;
+  el('listView').classList.toggle('hidden', showSettings);
+  el('settingsView').classList.toggle('hidden', !showSettings);
+  el('settingsBtn').classList.toggle('active', showSettings);
+  if (showSettings) {
+    populateSettingsForm();
+  } else {
+    render();
+  }
+}
+
+function render() {
+  renderHeader();
+  renderAlert();
+  renderList();
+}
+
+function applyPayload(res) {
+  if (!res) return;
+  if (res.settings) currentSettings = { ...DEFAULT_SETTINGS, ...res.settings };
+  if (typeof res.hasToken === 'boolean') currentHasToken = res.hasToken;
+  if (res.state) currentState = res.state;
+  if (!showingSettings) render();
+  else renderHeader();
+}
+
+async function init() {
+  try {
+    const stored = await chrome.storage.local.get(COLLAPSED_STORAGE_KEY);
+    if (Array.isArray(stored[COLLAPSED_STORAGE_KEY])) {
+      collapsedStacks = new Set(stored[COLLAPSED_STORAGE_KEY]);
+    }
+  } catch {
+    // Ignore
+  }
+
+  const res = await send({ type: 'GET_STATE' });
+  if (res?.ok) {
+    applyPayload(res);
+  }
+
+  const elapsed = Date.now() - (currentState.lastSyncedAt || 0);
+  if (currentSettings.enabled && elapsed > 45_000 && !currentState.syncing) {
+    currentState.syncing = true;
+    renderHeader();
+    try {
+      const syncRes = await send({ type: 'SYNC_NOW' });
+      applyPayload(syncRes);
+    } finally {
+      if (currentState.syncing) {
+        currentState.syncing = false;
+        renderHeader();
+      }
+    }
+  }
+}
+
+chrome.runtime.onMessage.addListener((msg) => {
+  if (msg?.type === 'STATE_UPDATED') {
+    applyPayload(msg);
+  } else if (msg?.type === 'TABS_UPDATED') {
+    currentState.openPrKeys = msg.openPrKeys || [];
+    currentState.activePrKey = msg.activePrKey || null;
+    if (!showingSettings) renderList();
+  }
+});
+
+// --- Event Listeners ---
+
+el('syncBtn').addEventListener('click', async () => {
+  if (!currentSettings.enabled) return;
+  currentState.syncing = true;
+  renderHeader();
+  try {
+    const res = await send({ type: 'SYNC_NOW' });
+    applyPayload(res);
+  } finally {
+    currentState.syncing = false;
+    renderHeader();
+  }
+});
+
+el('settingsBtn').addEventListener('click', () => {
+  setView(!showingSettings);
+});
+
+el('cancelSettingsBtn').addEventListener('click', () => {
+  setView(false);
+});
+
+el('filterPills').addEventListener('click', (e) => {
+  const btn = e.target.closest('.pill');
+  if (!btn) return;
+  currentFilter = btn.dataset.filter || 'all';
+  el('filterPills').querySelectorAll('.pill').forEach((p) => {
+    p.classList.toggle('active', p === btn);
+  });
+  renderList();
+});
+
+el('toggleMutedBtn').addEventListener('click', () => {
+  showingMuted = !showingMuted;
+  renderList();
+});
+
+el('clearMutedBtn').addEventListener('click', async () => {
+  const res = await send({ type: 'CLEAR_MUTED' });
+  showingMuted = false;
+  applyPayload(res);
+});
+
+for (const id of ['optExtraQuery', 'optAuthored', 'optReviewRequested', 'optAssigned', 'optDrafts']) {
+  el(id).addEventListener('input', updateQueryPreview);
+  el(id).addEventListener('change', updateQueryPreview);
+}
+
+el('testTokenBtn').addEventListener('click', async () => {
+  const token = el('optToken').value.trim();
+  const statusEl = el('tokenStatus');
+  statusEl.textContent = 'Testing token & search…';
+  statusEl.className = 'token-status';
+  try {
+    const res = await send({ type: 'TEST_TOKEN', token });
+    if (res?.ok) {
+      statusEl.textContent = `✓ Connected as @${res.login}`;
+      statusEl.className = 'token-status ok';
+    } else {
+      statusEl.textContent = `✕ ${res?.error || 'Token test failed'}`;
+      statusEl.className = 'token-status err';
+    }
+  } catch (err) {
+    statusEl.textContent = `✕ ${err?.message || 'Token test failed'}`;
+    statusEl.className = 'token-status err';
+  }
+});
+
+el('saveTokenBtn').addEventListener('click', async () => {
+  const token = el('optToken').value.trim();
+  const statusEl = el('tokenStatus');
+  if (!token) {
+    statusEl.textContent = 'Paste a token first.';
+    statusEl.className = 'token-status err';
+    return;
+  }
+  statusEl.textContent = 'Saving & syncing…';
+  statusEl.className = 'token-status';
+  try {
+    const res = await send({ type: 'SET_TOKEN', token });
+    if (res?.ok) {
+      applyPayload(res);
+      el('optToken').value = '';
+      populateSettingsForm();
+      statusEl.textContent = '✓ Token saved and synced.';
+      statusEl.className = 'token-status ok';
+    } else {
+      statusEl.textContent = `✕ ${res?.error || 'Could not save token.'}`;
+      statusEl.className = 'token-status err';
+    }
+  } catch (err) {
+    statusEl.textContent = `✕ ${err?.message || 'Could not save token.'}`;
+    statusEl.className = 'token-status err';
+  }
+});
+
+el('clearTokenBtn').addEventListener('click', async () => {
+  const statusEl = el('tokenStatus');
+  statusEl.textContent = 'Switching to Chrome session…';
+  statusEl.className = 'token-status';
+  try {
+    const res = await send({ type: 'CLEAR_TOKEN' });
+    applyPayload(res);
+    populateSettingsForm();
+    statusEl.textContent = '✓ Using Chrome GitHub session.';
+    statusEl.className = 'token-status ok';
+  } catch (err) {
+    statusEl.textContent = `✕ ${err?.message || 'Could not clear token.'}`;
+    statusEl.className = 'token-status err';
+  }
+});
+
+el('settingsView').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const patch = readSettingsFromForm();
+  const settingsErr = el('settingsError');
+
+  const validation = validateExtraQuery(patch.extraQuery);
+  if (!validation.ok) {
+    settingsErr.textContent = validation.error;
+    settingsErr.classList.remove('hidden');
+    return;
+  }
+
+  if (!patch.includeAuthored && !patch.includeReviewRequested && !patch.includeAssigned) {
+    settingsErr.textContent = 'Enable at least one PR category above.';
+    settingsErr.classList.remove('hidden');
+    return;
+  }
+
+  settingsErr.classList.add('hidden');
+  const saveBtn = el('saveSettingsBtn');
+  saveBtn.disabled = true;
+  saveBtn.textContent = 'Saving…';
+
+  try {
+    const res = await send({ type: 'UPDATE_SETTINGS', patch });
+    if (!res?.ok) {
+      settingsErr.textContent = res?.error || 'Could not save settings.';
+      settingsErr.classList.remove('hidden');
+      return;
+    }
+    applyPayload(res);
+    setView(false);
+  } catch (err) {
+    settingsErr.textContent = err?.message || 'Could not save settings.';
+    settingsErr.classList.remove('hidden');
+  } finally {
+    saveBtn.disabled = false;
+    saveBtn.textContent = 'Save & Sync';
+  }
+});
+
+init();
