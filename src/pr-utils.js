@@ -656,8 +656,20 @@ export function orderPrsWithStacks(prs) {
   return flat;
 }
 
+export function comparePrs(a, b, sortOrder = 'priority') {
+  if (sortOrder !== 'updated') {
+    const pa = bestPriority(a.reasons);
+    const pb = bestPriority(b.reasons);
+    if (pa !== pb) return pa - pb;
+  }
+  const ta = Date.parse(a.updatedAt || a.createdAt || '') || 0;
+  const tb = Date.parse(b.updatedAt || b.createdAt || '') || 0;
+  if (tb !== ta) return tb - ta;
+  return a.key.localeCompare(b.key);
+}
+
 /**
- * Merge PRs across category buckets into a single deduplicated, sorted list.
+ * Merge PRs across category buckets into a single deduplicated list.
  */
 export function mergePrBuckets(buckets, settings) {
   const s = { ...DEFAULT_SETTINGS, ...settings };
@@ -698,29 +710,14 @@ export function mergePrBuckets(buckets, settings) {
     }
   }
 
-  const merged = [...byKey.values()].filter((pr) => {
-    if (!s.includeDrafts && pr.isDraft) return false;
-    return true;
-  });
-
-  merged.sort((a, b) => {
-    if (s.sortOrder !== 'updated') {
-      const pa = bestPriority(a.reasons);
-      const pb = bestPriority(b.reasons);
-      if (pa !== pb) return pa - pb;
-    }
-    const ta = Date.parse(a.updatedAt || a.createdAt || '') || 0;
-    const tb = Date.parse(b.updatedAt || b.createdAt || '') || 0;
-    if (tb !== ta) return tb - ta;
-    return a.key.localeCompare(b.key);
-  });
-
-  return merged;
+  return [...byKey.values()]
+    .filter((pr) => s.includeDrafts || !pr.isDraft)
+    .sort((a, b) => comparePrs(a, b, s.sortOrder));
 }
 
 /**
- * Derive active and dismissed PR lists from one fetched collection and current
- * settings + dismissal map.
+ * Derive sorted active and dismissed PR lists from one fetched collection and
+ * current settings + dismissal map.
  */
 export function derivePrViews(allPrs, settings, rawMuted = {}) {
   const s = { ...DEFAULT_SETTINGS, ...settings };
@@ -729,8 +726,11 @@ export function derivePrViews(allPrs, settings, rawMuted = {}) {
   const mutedPrs = [];
   const resurfacedKeys = [];
 
-  for (const pr of allPrs || []) {
-    if (!s.includeDrafts && pr.isDraft) continue;
+  const sorted = [...(allPrs || [])]
+    .filter((pr) => s.includeDrafts || !pr.isDraft)
+    .sort((a, b) => comparePrs(a, b, s.sortOrder));
+
+  for (const pr of sorted) {
     const muteEntry = mutedMap[pr.key];
     if (muteEntry) {
       if (shouldResurfaceMutedPr(pr, muteEntry, s)) {

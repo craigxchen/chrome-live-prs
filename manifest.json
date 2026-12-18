@@ -4,7 +4,6 @@
   "version": "2.0.0",
   "description": "Arc-style Live Pull Requests sidebar for Google Chrome — auto-syncs your open GitHub PRs with collapsible stacks and live CI/review status.",
   "permissions": [
-    "tabs",
     "alarms",
     "storage",
     "sidePanel"

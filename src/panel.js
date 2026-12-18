@@ -25,6 +25,7 @@ const CI_FAIL_SVG = `<svg width="12" height="12" viewBox="0 0 16 16" fill="curre
 const CI_PENDING_SVG = `<svg width="10" height="10" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><circle cx="8" cy="8" r="5"/></svg>`;
 const APPROVED_SVG = `<svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 16A8 8 0 1 1 8 0a8 8 0 0 1 0 16Zm3.78-9.72a.751.751 0 0 0-.018-1.042.751.751 0 0 0-1.042-.018L6.75 9.19 5.28 7.72a.751.751 0 0 0-1.042.018.751.751 0 0 0-.018 1.042l2 2a.75.75 0 0 0 1.06 0Z"/></svg>`;
 const CHANGES_SVG = `<svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 16A8 8 0 1 1 8 0a8 8 0 0 1 0 16ZM8 4a.75.75 0 0 0-.75.75v3.5a.75.75 0 0 0 1.5 0v-3.5A.75.75 0 0 0 8 4Zm0 8a1 1 0 1 0 0-2 1 1 0 0 0 0 2Z"/></svg>`;
+const REVIEW_REQ_SVG = `<svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0a8 8 0 1 1 0 16A8 8 0 0 1 8 0ZM1.5 8a6.5 6.5 0 1 0 13 0 6.5 6.5 0 0 0-13 0Zm7-3.25v2.992l2.028.812a.75.75 0 0 1-.557 1.392l-2.5-1A.751.751 0 0 1 7 8.25v-3.5a.75.75 0 0 1 1.5 0Z"/></svg>`;
 
 let currentSettings = { ...DEFAULT_SETTINGS };
 let currentHasToken = false;
@@ -80,126 +81,50 @@ function createPrRow(pr, { isMuted = false, stackPos = null, openSet, activePrKe
 
   const row = document.createElement('div');
   row.className = `pr-item${isActive ? ' is-active' : ''}`;
-  row.setAttribute('role', 'button');
-  row.tabIndex = 0;
-  row.title = buildStatusTooltip(pr);
+  row.dataset.prKey = pr.key;
 
   const openPr = async (background = false) => {
     await send({ type: 'OPEN_OR_FOCUS_PR', key: pr.key, background });
   };
 
-  row.addEventListener('click', (e) => {
+  // Primary native button for opening/focusing the PR (sibling to the Hide button
+  // so there are no invalid nested interactive elements).
+  const openBtn = document.createElement('button');
+  openBtn.type = 'button';
+  openBtn.className = 'pr-open-btn';
+  openBtn.dataset.focusId = `pr:${pr.key}`;
+  openBtn.title = buildStatusTooltip(pr);
+  openBtn.addEventListener('click', (e) => {
     openPr(Boolean(e.metaKey || e.ctrlKey));
   });
-  row.addEventListener('auxclick', (e) => {
+  openBtn.addEventListener('auxclick', (e) => {
     if (e.button === 1) {
       e.preventDefault();
       openPr(true);
     }
   });
-  row.addEventListener('keydown', (e) => {
-    if (e.target !== row) return;
-    if (e.key === 'Enter' || e.key === ' ') {
-      e.preventDefault();
-      openPr(Boolean(e.metaKey || e.ctrlKey));
-    }
-  });
 
-  // Calm single leading PR state icon
+  // Strictly GitHub-accurate PR icon: green for Open, grey for Draft (never purple,
+  // which signifies Merged on GitHub).
   const iconWrap = document.createElement('span');
-  iconWrap.className = 'pr-state-icon';
-  if (pr.isDraft) {
-    iconWrap.classList.add('draft');
-    iconWrap.innerHTML = DRAFT_ICON_SVG;
-  } else {
-    if (pr.reviewDecision === 'CHANGES_REQUESTED') iconWrap.classList.add('changes');
-    else if (pr.reasons?.includes('reviewRequested')) iconWrap.classList.add('review-me');
-    else if (pr.reviewDecision === 'APPROVED') iconWrap.classList.add('approved');
-    iconWrap.innerHTML = PR_ICON_SVG;
-  }
+  iconWrap.className = pr.isDraft ? 'pr-state-icon draft' : 'pr-state-icon';
+  iconWrap.innerHTML = pr.isDraft ? DRAFT_ICON_SVG : PR_ICON_SVG;
 
   const main = document.createElement('div');
   main.className = 'pr-main';
 
-  const titleRow = document.createElement('div');
-  titleRow.className = 'pr-title-row';
-
   const title = document.createElement('div');
   title.className = 'pr-title';
   title.textContent = pr.title;
-
-  // Quiet inline status indicators on the right (swaps to Hide button on hover)
-  const right = document.createElement('div');
-  right.className = 'pr-right';
-
-  const indicators = document.createElement('div');
-  indicators.className = 'status-indicators';
-
-  if (pr.reviewDecision === 'APPROVED') {
-    const rev = document.createElement('span');
-    rev.className = 'rev-icon approved';
-    rev.title = 'Approved';
-    rev.innerHTML = APPROVED_SVG;
-    indicators.appendChild(rev);
-  } else if (pr.reviewDecision === 'CHANGES_REQUESTED') {
-    const rev = document.createElement('span');
-    rev.className = 'rev-icon changes';
-    rev.title = 'Changes requested';
-    rev.innerHTML = CHANGES_SVG;
-    indicators.appendChild(rev);
-  }
-
-  if (pr.ciStatus === 'SUCCESS') {
-    const ci = document.createElement('span');
-    ci.className = 'ci-icon ok';
-    ci.title = 'Checks passing';
-    ci.innerHTML = CI_OK_SVG;
-    indicators.appendChild(ci);
-  } else if (pr.ciStatus === 'FAILURE') {
-    const ci = document.createElement('span');
-    ci.className = 'ci-icon fail';
-    ci.title = 'Checks failing';
-    ci.innerHTML = CI_FAIL_SVG;
-    indicators.appendChild(ci);
-  } else if (pr.ciStatus === 'PENDING') {
-    const ci = document.createElement('span');
-    ci.className = 'ci-icon pending';
-    ci.title = 'Checks running';
-    ci.innerHTML = CI_PENDING_SVG;
-    indicators.appendChild(ci);
-  }
-
-  const muteBtn = document.createElement('button');
-  muteBtn.type = 'button';
-  muteBtn.className = 'pr-mute-btn';
-  muteBtn.title = isMuted ? 'Restore PR' : 'Hide PR';
-  muteBtn.innerHTML = isMuted
-    ? `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>`
-    : `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"/><path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61"/><line x1="2" x2="22" y1="2" y2="22"/></svg>`;
-
-  muteBtn.addEventListener('click', async (e) => {
-    e.stopPropagation();
-    const res = await send({ type: 'TOGGLE_MUTE_PR', key: pr.key });
-    applyPayload(res);
-  });
-
-  if (indicators.children.length > 0) {
-    right.appendChild(indicators);
-  }
-  right.appendChild(muteBtn);
-
-  titleRow.append(title, right);
-  main.appendChild(titleRow);
+  main.appendChild(title);
 
   // Quiet single-line metadata: [dot] [1/3 ·] repo #42 · @author · 2d [· Draft]
   const meta = document.createElement('div');
   meta.className = 'pr-meta';
-  if (isOpen) {
-    const dot = document.createElement('span');
-    dot.className = 'open-dot';
-    dot.title = 'Open in a tab';
-    meta.appendChild(dot);
-  }
+  const openDot = document.createElement('span');
+  openDot.className = `open-dot${isOpen ? '' : ' hidden'}`;
+  openDot.title = 'Open in a tab';
+  meta.appendChild(openDot);
 
   const metaText = document.createElement('span');
   metaText.className = 'pr-meta-text';
@@ -233,8 +158,76 @@ function createPrRow(pr, { isMuted = false, stackPos = null, openSet, activePrKe
 
   meta.appendChild(metaText);
   main.appendChild(meta);
+  openBtn.append(iconWrap, main);
 
-  row.append(iconWrap, main);
+  // Quiet inline status indicators + sibling Hide button
+  const right = document.createElement('div');
+  right.className = 'pr-right';
+
+  const indicators = document.createElement('div');
+  indicators.className = 'status-indicators';
+
+  if (pr.reviewDecision === 'APPROVED') {
+    const rev = document.createElement('span');
+    rev.className = 'rev-icon approved';
+    rev.title = 'Approved';
+    rev.innerHTML = APPROVED_SVG;
+    indicators.appendChild(rev);
+  } else if (pr.reviewDecision === 'CHANGES_REQUESTED') {
+    const rev = document.createElement('span');
+    rev.className = 'rev-icon changes';
+    rev.title = 'Changes requested';
+    rev.innerHTML = CHANGES_SVG;
+    indicators.appendChild(rev);
+  } else if (pr.reasons?.includes('reviewRequested')) {
+    const rev = document.createElement('span');
+    rev.className = 'rev-icon pending';
+    rev.title = 'Your review requested';
+    rev.innerHTML = REVIEW_REQ_SVG;
+    indicators.appendChild(rev);
+  }
+
+  if (pr.ciStatus === 'SUCCESS') {
+    const ci = document.createElement('span');
+    ci.className = 'ci-icon ok';
+    ci.title = 'Checks passing';
+    ci.innerHTML = CI_OK_SVG;
+    indicators.appendChild(ci);
+  } else if (pr.ciStatus === 'FAILURE') {
+    const ci = document.createElement('span');
+    ci.className = 'ci-icon fail';
+    ci.title = 'Checks failing';
+    ci.innerHTML = CI_FAIL_SVG;
+    indicators.appendChild(ci);
+  } else if (pr.ciStatus === 'PENDING') {
+    const ci = document.createElement('span');
+    ci.className = 'ci-icon pending';
+    ci.title = 'Checks running';
+    ci.innerHTML = CI_PENDING_SVG;
+    indicators.appendChild(ci);
+  }
+
+  const muteBtn = document.createElement('button');
+  muteBtn.type = 'button';
+  muteBtn.className = 'pr-mute-btn';
+  muteBtn.title = isMuted ? 'Restore PR' : 'Hide PR';
+  muteBtn.setAttribute('aria-label', isMuted ? `Restore ${pr.title}` : `Hide ${pr.title}`);
+  muteBtn.innerHTML = isMuted
+    ? `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>`
+    : `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"/><path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61"/><line x1="2" x2="22" y1="2" y2="22"/></svg>`;
+
+  muteBtn.addEventListener('click', async (e) => {
+    e.stopPropagation();
+    const res = await send({ type: 'TOGGLE_MUTE_PR', key: pr.key });
+    applyPayload(res);
+  });
+
+  if (indicators.children.length > 0) {
+    right.appendChild(indicators);
+  }
+  right.appendChild(muteBtn);
+
+  row.append(openBtn, right);
   return row;
 }
 
@@ -260,6 +253,7 @@ function createStackFolder(stackNode, { openSet, activePrKey }) {
   const header = document.createElement('button');
   header.type = 'button';
   header.className = 'stack-header';
+  header.dataset.focusId = `stack:${stackNode.id}`;
   header.setAttribute('aria-expanded', String(!isCollapsed));
   header.addEventListener('click', () => toggleStackCollapsed(stackNode.id));
 
@@ -407,7 +401,19 @@ function renderAlert() {
   }
 }
 
+function updateTabHighlightsInPlace() {
+  const openSet = new Set(currentState.openPrKeys || []);
+  const activePrKey = currentState.activePrKey || null;
+  for (const row of document.querySelectorAll('.pr-item[data-pr-key]')) {
+    const key = row.dataset.prKey;
+    row.classList.toggle('is-active', key === activePrKey);
+    const dot = row.querySelector('.open-dot');
+    if (dot) dot.classList.toggle('hidden', !openSet.has(key));
+  }
+}
+
 function renderList() {
+  const prevFocusId = document.activeElement?.dataset?.focusId || null;
   const prs = Array.isArray(currentState.prs) ? currentState.prs : [];
   const mutedPrs = Array.isArray(currentState.mutedPrs) ? currentState.mutedPrs : [];
   const openSet = new Set(currentState.openPrKeys || []);
@@ -483,6 +489,11 @@ function renderList() {
     mutedFooter.classList.add('hidden');
     mutedListEl.classList.add('hidden');
   }
+
+  if (prevFocusId) {
+    const target = document.querySelector(`[data-focus-id="${CSS.escape(prevFocusId)}"]`);
+    if (target) target.focus({ preventScroll: true });
+  }
 }
 
 function readSettingsFromForm() {
@@ -537,19 +548,7 @@ function updateQueryPreview() {
   previewEl.classList.remove('hidden');
 }
 
-function populateSettingsForm() {
-  for (const [domId, settingKey] of CHECKBOX_BINDINGS) {
-    el(domId).checked = Boolean(currentSettings[settingKey]);
-  }
-  el('optExtraQuery').value = currentSettings.extraQuery || '';
-  el('optSyncInterval').value = String(currentSettings.syncIntervalMinutes || 2);
-  el('optSortOrder').value = currentSettings.sortOrder || 'priority';
-
-  el('optToken').value = '';
-  el('tokenStatus').textContent = '';
-  el('tokenStatus').className = 'token-status';
-  el('settingsError').classList.add('hidden');
-
+function renderConnectionControls() {
   const savedBanner = el('tokenSavedState');
   const clearTokenBtn = el('clearTokenBtn');
   if (currentHasToken) {
@@ -577,7 +576,22 @@ function populateSettingsForm() {
   } else {
     debugEl.classList.add('hidden');
   }
+}
 
+function populateSettingsForm() {
+  for (const [domId, settingKey] of CHECKBOX_BINDINGS) {
+    el(domId).checked = Boolean(currentSettings[settingKey]);
+  }
+  el('optExtraQuery').value = currentSettings.extraQuery || '';
+  el('optSyncInterval').value = String(currentSettings.syncIntervalMinutes || 2);
+  el('optSortOrder').value = currentSettings.sortOrder || 'priority';
+
+  el('optToken').value = '';
+  el('tokenStatus').textContent = '';
+  el('tokenStatus').className = 'token-status';
+  el('settingsError').classList.add('hidden');
+
+  renderConnectionControls();
   updateQueryPreview();
 }
 
@@ -645,7 +659,7 @@ chrome.runtime.onMessage.addListener((msg) => {
   } else if (msg?.type === 'TABS_UPDATED') {
     currentState.openPrKeys = msg.openPrKeys || [];
     currentState.activePrKey = msg.activePrKey || null;
-    if (!showingSettings) renderList();
+    if (!showingSettings) updateTabHighlightsInPlace();
   }
 });
 
@@ -730,15 +744,25 @@ el('saveTokenBtn').addEventListener('click', async () => {
   statusEl.className = 'token-status';
   try {
     const res = await send({ type: 'SET_TOKEN', token });
-    if (res?.ok) {
-      applyPayload(res);
-      el('optToken').value = '';
-      populateSettingsForm();
-      statusEl.textContent = '✓ Token saved and synced.';
-      statusEl.className = 'token-status ok';
-    } else {
+    if (!res?.ok) {
       statusEl.textContent = `✕ ${res?.error || 'Could not save token.'}`;
       statusEl.className = 'token-status err';
+      return;
+    }
+    applyPayload(res);
+    el('optToken').value = '';
+    renderConnectionControls();
+    updateQueryPreview();
+
+    if (res.state?.error) {
+      statusEl.textContent = `Token saved, but sync failed: ${res.state.error}`;
+      statusEl.className = 'token-status err';
+    } else if (!res.settings?.enabled) {
+      statusEl.textContent = '✓ Token saved (live syncing is currently paused).';
+      statusEl.className = 'token-status ok';
+    } else {
+      statusEl.textContent = '✓ Token saved and synced.';
+      statusEl.className = 'token-status ok';
     }
   } catch (err) {
     statusEl.textContent = `✕ ${err?.message || 'Could not save token.'}`;
@@ -752,10 +776,25 @@ el('clearTokenBtn').addEventListener('click', async () => {
   statusEl.className = 'token-status';
   try {
     const res = await send({ type: 'CLEAR_TOKEN' });
+    if (!res?.ok) {
+      statusEl.textContent = `✕ ${res?.error || 'Could not remove token.'}`;
+      statusEl.className = 'token-status err';
+      return;
+    }
     applyPayload(res);
-    populateSettingsForm();
-    statusEl.textContent = '✓ Using Chrome GitHub session.';
-    statusEl.className = 'token-status ok';
+    renderConnectionControls();
+    updateQueryPreview();
+
+    if (res.state?.error) {
+      statusEl.textContent = `Token removed, but session sync failed: ${res.state.error}`;
+      statusEl.className = 'token-status err';
+    } else if (!res.settings?.enabled) {
+      statusEl.textContent = '✓ Token removed (live syncing is currently paused).';
+      statusEl.className = 'token-status ok';
+    } else {
+      statusEl.textContent = '✓ Token removed — using Chrome GitHub session.';
+      statusEl.className = 'token-status ok';
+    }
   } catch (err) {
     statusEl.textContent = `✕ ${err?.message || 'Could not clear token.'}`;
     statusEl.className = 'token-status err';

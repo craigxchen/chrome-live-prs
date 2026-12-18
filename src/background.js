@@ -1,6 +1,7 @@
 import {
   enrichSessionPrStatuses,
   fetchOpenPullRequests,
+  isStatusCacheEntryFresh,
   testGitHubToken,
 } from './github.js';
 import {
@@ -16,6 +17,7 @@ const SYNC_ALARM_NAME = 'live-prs-sync';
 const DEBOUNCE_ALARM_NAME = 'live-prs-debounced-sync';
 const MAX_DISMISSALS_PER_VIEWER = 200;
 const DISMISSAL_MAX_AGE_MS = 90 * 24 * 60 * 60 * 1000;
+const AUTH_FAILURE_CODES = new Set(['NOT_LOGGED_IN', 'INVALID_TOKEN']);
 
 const STORAGE_KEYS = {
   SETTINGS: 'settings',
@@ -97,6 +99,12 @@ async function writeLastSync(patch) {
   return next;
 }
 
+async function replaceLastSync(patch = {}) {
+  const next = { ...DEFAULT_LAST_SYNC, ...patch };
+  await chrome.storage.local.set({ [STORAGE_KEYS.LAST_SYNC]: next });
+  return next;
+}
+
 function viewerBucketKey(viewerLogin) {
   return viewerLogin ? viewerLogin.toLowerCase() : '_default';
 }
@@ -148,18 +156,18 @@ async function writeStatusCache(viewerLogin, cache) {
   await chrome.storage.local.set({ [STORAGE_KEYS.STATUS_CACHE]: byViewer });
 }
 
-// --- Open / Active Tab Awareness (for Arc-style sidebar highlights) ---
+// --- Open / Active GitHub Tab Awareness (uses host_permissions only — no "tabs" permission!) ---
 
 async function getOpenTabSnapshot() {
   try {
-    const [allTabs, focusedWin] = await Promise.all([
-      chrome.tabs.query({}),
+    const [ghTabs, focusedWin] = await Promise.all([
+      chrome.tabs.query({ url: 'https://github.com/*' }),
       chrome.windows.getLastFocused({ windowTypes: ['normal'] }).catch(() => null),
     ]);
     const openPrKeys = new Set();
     let activePrKey = null;
 
-    for (const tab of allTabs) {
+    for (const tab of ghTabs) {
       const parsed = parsePrUrl(tab.url || tab.pendingUrl || '');
       if (!parsed) continue;
       openPrKeys.add(parsed.key);
@@ -174,8 +182,8 @@ async function getOpenTabSnapshot() {
 }
 
 async function focusOrOpenPr(pr, { background = false } = {}) {
-  const allTabs = await chrome.tabs.query({});
-  const existing = allTabs.find((t) => {
+  const ghTabs = await chrome.tabs.query({ url: 'https://github.com/*' });
+  const existing = ghTabs.find((t) => {
     const parsed = parsePrUrl(t.url || t.pendingUrl || '');
     return parsed?.key === pr.key;
   });
@@ -264,7 +272,7 @@ async function updateBadge(settings, uiState) {
     pr.reasons?.includes('reviewRequested')
   ).length;
   await chrome.action.setBadgeBackgroundColor({
-    color: reviewCount > 0 ? '#7C5CFF' : '#475569',
+    color: reviewCount > 0 ? '#D97706' : '#475569',
   });
 }
 
@@ -311,53 +319,41 @@ async function ensureSyncAlarm(settings, { forceReset = false } = {}) {
 // --- Single Coordinated Sync Pipeline ---
 
 async function executeSyncOnce(targetGeneration) {
-  const [{ settings, token }, prevLastSync] = await Promise.all([
-    readSettingsAndToken(),
-    readLastSync(),
-  ]);
-
+  const { settings, token } = await readSettingsAndToken();
   if (!settings.enabled) {
-    return buildUiPayload();
+    return;
   }
-
-  const desiredMode = token ? 'token' : 'session';
-  const cachedSessionLogin =
-    desiredMode === 'session' && prevLastSync.authMode === 'session'
-      ? prevLastSync.viewerLogin
-      : null;
 
   broadcastUiState().catch(() => {});
 
-  const fetched = await fetchOpenPullRequests(settings, {
-    token,
-    cachedSessionLogin,
-  });
-
-  if (targetGeneration !== syncGeneration) {
-    return null;
-  }
+  const fetched = await fetchOpenPullRequests(settings, { token });
 
   let activePrsForEnrich = [];
-  let latestEnabled = true;
+  let shouldEnrich = false;
 
   await withMutationLock(async () => {
+    // Recheck generation inside the lock so invalidated fetches never commit
+    if (targetGeneration !== syncGeneration) return;
+
     const { settings: curSettings } = await readSettingsAndToken();
-    latestEnabled = curSettings.enabled;
     if (!curSettings.enabled) return;
 
     const dismissals = await readDismissals(fetched.viewerLogin);
 
+    // Pre-hydrate only FRESH cached statuses for instant first paint;
+    // enrichSessionPrStatuses remains sole owner of TTL expiration and refresh.
     let allPrs = fetched.allPrs;
     if (fetched.mode === 'session' && allPrs.length > 0) {
       const cache = await readStatusCache(fetched.viewerLogin);
+      const now = Date.now();
       allPrs = allPrs.map((pr) => {
+        const versionKey = pr.updatedAt || pr.createdAt || null;
         const c = cache[pr.key];
-        const vKey = pr.updatedAt || pr.createdAt || null;
-        if (c && c.versionKey === vKey) {
+        if (isStatusCacheEntryFresh(c, versionKey, now)) {
           return {
             ...pr,
-            ciStatus: pr.ciStatus || c.ciStatus || null,
-            reviewDecision: pr.reviewDecision || c.reviewDecision || null,
+            ciStatus: c.ciStatus ?? null,
+            reviewDecision: c.reviewDecision ?? null,
           };
         }
         return pr;
@@ -372,7 +368,7 @@ async function executeSyncOnce(targetGeneration) {
       await writeDismissals(fetched.viewerLogin, nextDismissals);
     }
 
-    await writeLastSync({
+    await replaceLastSync({
       allPrs,
       lastSyncedAt: Date.now(),
       viewerLogin: fetched.viewerLogin,
@@ -384,19 +380,14 @@ async function executeSyncOnce(targetGeneration) {
     });
 
     activePrsForEnrich = activePrs;
+    shouldEnrich = fetched.mode === 'session' && activePrs.length > 0;
   });
 
-  if (targetGeneration !== syncGeneration) {
-    return null;
-  }
+  if (targetGeneration !== syncGeneration) return;
 
-  const payload = await broadcastUiState();
-
-  if (fetched.mode === 'session' && latestEnabled && activePrsForEnrich.length > 0) {
+  if (shouldEnrich) {
     enrichInBackground(fetched.viewerLogin, activePrsForEnrich, targetGeneration).catch(() => {});
   }
-
-  return payload;
 }
 
 async function enrichInBackground(viewerLogin, activePrs, expectedGeneration) {
@@ -406,32 +397,35 @@ async function enrichInBackground(viewerLogin, activePrs, expectedGeneration) {
     statusCache
   );
 
-  if (expectedGeneration !== syncGeneration) return;
-
+  let updated = false;
   await withMutationLock(async () => {
     if (expectedGeneration !== syncGeneration) return;
-    await writeStatusCache(viewerLogin, nextCache);
+
     const lastSync = await readLastSync();
     if (lastSync.viewerLogin !== viewerLogin || lastSync.authMode !== 'session') return;
 
+    await writeStatusCache(viewerLogin, nextCache);
+
     const byKey = new Map(enriched.map((p) => [p.key, p]));
-    let changed = false;
     const updatedAll = lastSync.allPrs.map((pr) => {
       const e = byKey.get(pr.key);
       if (!e) return pr;
+      const curVer = pr.updatedAt || pr.createdAt || null;
+      const enrichedVer = e.updatedAt || e.createdAt || null;
+      if (curVer !== enrichedVer) return pr;
       if (e.ciStatus !== pr.ciStatus || e.reviewDecision !== pr.reviewDecision) {
-        changed = true;
+        updated = true;
         return { ...pr, ciStatus: e.ciStatus, reviewDecision: e.reviewDecision };
       }
       return pr;
     });
 
-    if (changed) {
+    if (updated) {
       await writeLastSync({ allPrs: updatedAll });
     }
   });
 
-  if (expectedGeneration === syncGeneration) {
+  if (updated && expectedGeneration === syncGeneration) {
     await broadcastUiState();
   }
 }
@@ -449,27 +443,39 @@ function requestSync({ invalidateInFlight = false } = {}) {
   }
 
   const runner = (async () => {
-    let lastPayload = null;
     try {
       let shouldRun = true;
       while (shouldRun) {
         shouldRun = false;
+        // Distinct generation for every sync execution prevents overlapping
+        // background enrichment jobs from overwriting newer snapshots.
+        syncGeneration += 1;
         const gen = syncGeneration;
 
         try {
-          lastPayload = await executeSyncOnce(gen);
+          await executeSyncOnce(gen);
         } catch (err) {
-          if (gen === syncGeneration) {
-            await withMutationLock(async () => {
-              const prev = await readLastSync();
-              await writeLastSync({
-                viewerLogin: err?.code === 'NOT_LOGGED_IN' ? null : prev.viewerLogin,
-                error: err?.message || String(err),
-                errorCode: err?.code || 'UNKNOWN_ERROR',
+          await withMutationLock(async () => {
+            if (gen !== syncGeneration) return;
+            const errorCode = err?.code || 'UNKNOWN_ERROR';
+            const errorMsg = err?.message || String(err);
+
+            if (AUTH_FAILURE_CODES.has(errorCode)) {
+              // Definitive auth failure: clear private PR metadata completely
+              const { token } = await readSettingsAndToken();
+              await replaceLastSync({
+                authMode: token ? 'token' : 'session',
+                error: errorMsg,
+                errorCode,
               });
-            });
-            lastPayload = await broadcastUiState();
-          }
+            } else {
+              // Transient network/rate-limit error: preserve last good PR list
+              await writeLastSync({
+                error: errorMsg,
+                errorCode,
+              });
+            }
+          });
         }
 
         if (pendingSync) {
@@ -479,10 +485,10 @@ function requestSync({ invalidateInFlight = false } = {}) {
       }
     } finally {
       activeSyncPromise = null;
-      await broadcastUiState().catch(() => {});
     }
 
-    return lastPayload || (await buildUiPayload());
+    // Broadcast and return final settled state (`syncing: false`)
+    return broadcastUiState();
   })();
 
   activeSyncPromise = runner;
@@ -529,6 +535,12 @@ chrome.tabs.onActivated.addListener(() => {
 
 chrome.tabs.onRemoved.addListener(() => {
   broadcastTabHighlight().catch(() => {});
+});
+
+chrome.windows.onFocusChanged.addListener((windowId) => {
+  if (windowId !== chrome.windows.WINDOW_ID_NONE) {
+    broadcastTabHighlight().catch(() => {});
+  }
 });
 
 chrome.tabs.onUpdated.addListener(async (_tabId, changeInfo, tab) => {
@@ -649,21 +661,35 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
             sendResponse({ ok: false, error: 'Token is empty.' });
             return;
           }
+          let enabled = true;
           await withMutationLock(async () => {
+            syncGeneration += 1;
+            const cur = await readSettingsAndToken();
+            enabled = cur.settings.enabled;
             await chrome.storage.local.set({ [STORAGE_KEYS.TOKEN]: trimmed });
-            await writeLastSync({ viewerLogin: null, authMode: 'token', error: null, errorCode: null });
+            // Clear prior account's PR metadata atomically when credentials change
+            await replaceLastSync({ authMode: 'token' });
           });
-          const payload = await requestSync({ invalidateInFlight: true });
+          const payload = enabled
+            ? await requestSync({ invalidateInFlight: true })
+            : await broadcastUiState();
           sendResponse({ ok: true, ...payload });
           break;
         }
 
         case 'CLEAR_TOKEN': {
+          let enabled = true;
           await withMutationLock(async () => {
+            syncGeneration += 1;
+            const cur = await readSettingsAndToken();
+            enabled = cur.settings.enabled;
             await chrome.storage.local.remove(STORAGE_KEYS.TOKEN);
-            await writeLastSync({ viewerLogin: null, authMode: 'session', error: null, errorCode: null });
+            // Clear PAT-sourced private PR metadata immediately on token removal
+            await replaceLastSync({ authMode: 'session' });
           });
-          const payload = await requestSync({ invalidateInFlight: true });
+          const payload = enabled
+            ? await requestSync({ invalidateInFlight: true })
+            : await broadcastUiState();
           sendResponse({ ok: true, ...payload });
           break;
         }

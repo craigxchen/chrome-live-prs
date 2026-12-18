@@ -21,18 +21,43 @@ const DEFAULT_TIMEOUT_MS = 15_000;
 const ENRICH_TIMEOUT_MS = 10_000;
 const MAX_GRAPHQL_PAGES = 4; // up to 200 PRs per category
 const MAX_BLACKBIRD_PAGES = 5; // up to 50 PRs per category
-const STATUS_CACHE_TTL_MS = 5 * 60_000;
-const PENDING_CACHE_TTL_MS = 90_000;
+export const STATUS_CACHE_TTL_MS = 5 * 60_000;
+export const PENDING_CACHE_TTL_MS = 90_000;
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function fetchWithTimeout(url, options = {}, timeoutMs = DEFAULT_TIMEOUT_MS) {
+/**
+ * Fetch and consume the response body under one shared AbortController deadline
+ * so stalled response streams also time out cleanly.
+ */
+async function fetchBodyWithTimeout(url, options = {}, { mode = 'json', timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    return await fetch(url, { ...options, signal: controller.signal });
+    const resp = await fetch(url, { ...options, signal: controller.signal });
+    const contentType = resp.headers.get('content-type') || '';
+    const status = resp.status;
+    const ok = resp.ok;
+    const finalUrl = resp.url || url;
+
+    if (mode === 'text') {
+      const text = await resp.text();
+      return { ok, status, contentType, finalUrl, text };
+    }
+
+    const text = await resp.text();
+    let json = null;
+    let jsonError = false;
+    if (text && contentType.includes('application/json')) {
+      try {
+        json = JSON.parse(text);
+      } catch {
+        jsonError = true;
+      }
+    }
+    return { ok, status, contentType, finalUrl, text, json, jsonError };
   } catch (err) {
     if (err?.name === 'AbortError') {
       throw new GitHubFetchError(
@@ -110,7 +135,7 @@ async function fetchGraphQLCategory(token, q) {
   let truncated = false;
 
   for (let page = 1; page <= MAX_GRAPHQL_PAGES; page++) {
-    const resp = await fetchWithTimeout('https://api.github.com/graphql', {
+    const resp = await fetchBodyWithTimeout('https://api.github.com/graphql', {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${token.trim()}`,
@@ -138,15 +163,11 @@ async function fetchGraphQLCategory(token, q) {
     if (!resp.ok) {
       throw new GitHubFetchError('API_ERROR', `GitHub API returned HTTP ${resp.status}.`);
     }
-
-    let json;
-    try {
-      json = await resp.json();
-    } catch {
+    if (resp.jsonError || !resp.json) {
       throw new GitHubFetchError('API_ERROR', 'GitHub GraphQL returned invalid JSON.');
     }
 
-    const parsed = parseGraphQLSearchPage(json, q.reason);
+    const parsed = parseGraphQLSearchPage(resp.json, q.reason);
     if (!parsed.valid) {
       throw new GitHubFetchError('API_ERROR', `GitHub GraphQL error: ${parsed.error}`);
     }
@@ -188,12 +209,16 @@ async function fetchViaGraphQL(token, queries) {
 }
 
 async function fetchViewerLoginFromSession() {
-  const resp = await fetchWithTimeout('https://github.com/pulls', {
-    method: 'GET',
-    credentials: 'include',
-    redirect: 'follow',
-    headers: { Accept: 'text/html,application/xhtml+xml' },
-  });
+  const resp = await fetchBodyWithTimeout(
+    'https://github.com/pulls',
+    {
+      method: 'GET',
+      credentials: 'include',
+      redirect: 'follow',
+      headers: { Accept: 'text/html,application/xhtml+xml' },
+    },
+    { mode: 'text' }
+  );
 
   if (resp.status === 429) {
     throw new GitHubFetchError(
@@ -202,8 +227,7 @@ async function fetchViewerLoginFromSession() {
     );
   }
 
-  const html = await resp.text();
-  if (resp.status === 401 || detectLoggedOutHtml(html, resp.url)) {
+  if (resp.status === 401 || detectLoggedOutHtml(resp.text, resp.finalUrl)) {
     throw new GitHubFetchError(
       'NOT_LOGGED_IN',
       'Not signed in to GitHub in Chrome. Sign in at github.com or add a Personal Access Token.'
@@ -216,7 +240,7 @@ async function fetchViewerLoginFromSession() {
     );
   }
 
-  const login = extractUserLoginFromHtml(html);
+  const login = extractUserLoginFromHtml(resp.text);
   if (!login) {
     throw new GitHubFetchError(
       'NOT_LOGGED_IN',
@@ -237,7 +261,7 @@ async function fetchBlackbirdCategory(q) {
 
     let resp;
     for (let attempt = 0; attempt < 2; attempt++) {
-      resp = await fetchWithTimeout(searchUrl, {
+      resp = await fetchBodyWithTimeout(searchUrl, {
         method: 'GET',
         credentials: 'include',
         redirect: 'follow',
@@ -269,25 +293,20 @@ async function fetchBlackbirdCategory(q) {
       );
     }
 
-    const contentType = resp.headers.get('content-type') || '';
-    if (!contentType.includes('application/json')) {
+    if (!resp.contentType.includes('application/json')) {
       throw new GitHubFetchError(
         'UNSUPPORTED_RESPONSE',
         'GitHub search returned an unexpected non-JSON response. Please sign in or add a PAT.'
       );
     }
-
-    let json;
-    try {
-      json = await resp.json();
-    } catch {
+    if (resp.jsonError || !resp.json) {
       throw new GitHubFetchError(
         'UNSUPPORTED_RESPONSE',
         'GitHub search returned malformed JSON.'
       );
     }
 
-    const parsed = parseBlackbirdSearchJson(json, q.reason);
+    const parsed = parseBlackbirdSearchJson(resp.json, q.reason);
     if (!parsed.valid) {
       if (parsed.loggedOut) {
         throw new GitHubFetchError(
@@ -312,8 +331,10 @@ async function fetchBlackbirdCategory(q) {
   return { items: allItems, truncated };
 }
 
-async function fetchViaSession(settings, cachedSessionLogin = null) {
-  const viewerLogin = cachedSessionLogin || (await fetchViewerLoginFromSession());
+async function fetchViaSession(settings) {
+  // Always resolve the active browser session identity so GitHub account
+  // switches immediately update queries, viewer identity, and scoped caches.
+  const viewerLogin = await fetchViewerLoginFromSession();
   const queries = buildGitHubSearchQueries(settings, { identityLogin: viewerLogin });
   const buckets = {};
   const debug = {};
@@ -330,13 +351,9 @@ async function fetchViaSession(settings, cachedSessionLogin = null) {
 }
 
 /**
- * Fetch all open PRs matching settings (without applying dismissals yet so
- * callers can combine with the latest dismissal state inside a single lock).
+ * Fetch all open PRs matching settings.
  */
-export async function fetchOpenPullRequests(
-  settings,
-  { token = '', cachedSessionLogin = null } = {}
-) {
+export async function fetchOpenPullRequests(settings, { token = '' } = {}) {
   const validation = validateExtraQuery(settings?.extraQuery);
   if (!validation.ok) {
     throw new GitHubFetchError('INVALID_QUERY', validation.error);
@@ -347,7 +364,7 @@ export async function fetchOpenPullRequests(
   if (baseQueries.length === 0) {
     return {
       mode: trimmedToken ? 'token' : 'session',
-      viewerLogin: trimmedToken ? null : cachedSessionLogin,
+      viewerLogin: null,
       allPrs: [],
       truncated: false,
       debug: {},
@@ -356,7 +373,7 @@ export async function fetchOpenPullRequests(
 
   const raw = trimmedToken
     ? await fetchViaGraphQL(trimmedToken, baseQueries)
-    : await fetchViaSession(settings, cachedSessionLogin);
+    : await fetchViaSession(settings);
 
   const allPrs = mergePrBuckets(raw.buckets, settings);
   return {
@@ -368,84 +385,81 @@ export async function fetchOpenPullRequests(
   };
 }
 
-async function fetchSinglePrStatus(pr) {
-  const needChecks = !pr.ciStatus;
-  const needSidebar = !pr.reviewDecision;
+export function isStatusCacheEntryFresh(entry, versionKey, now = Date.now()) {
+  if (!entry || entry.versionKey !== versionKey) return false;
+  const age = now - (entry.fetchedAt || 0);
+  if (age < 0) return false;
+  const ttl = entry.ciStatus === 'PENDING' ? PENDING_CACHE_TTL_MS : STATUS_CACHE_TTL_MS;
+  return age < ttl;
+}
+
+async function fetchSinglePrStatus(pr, { timeoutMs = ENRICH_TIMEOUT_MS } = {}) {
   let rateLimited = false;
-  let ciStatus = pr.ciStatus || null;
-  let reviewDecision = pr.reviewDecision || null;
-  let checksOk = !needChecks;
-  let sidebarOk = !needSidebar;
+  let ciStatus = null;
+  let reviewDecision = null;
+  let checksOk = false;
+  let sidebarOk = false;
 
-  const tasks = [];
-  if (needChecks) {
-    tasks.push(
-      fetchWithTimeout(
-        `${pr.url}/checks`,
-        { method: 'GET', credentials: 'include', headers: { Accept: 'application/json' } },
-        ENRICH_TIMEOUT_MS
-      )
-        .then(async (res) => {
-          if (res.status === 429) {
-            rateLimited = true;
-            return;
-          }
-          if (res.ok && (res.headers.get('content-type') || '').includes('application/json')) {
-            const json = await res.json();
-            ciStatus = parseChecksRouteJson(json);
-            checksOk = true;
-          }
-        })
-        .catch(() => {})
-    );
-  }
-  if (needSidebar) {
-    tasks.push(
-      fetchWithTimeout(
-        `${pr.url}/partials/sidebar`,
-        { method: 'GET', credentials: 'include', headers: { Accept: 'application/json' } },
-        ENRICH_TIMEOUT_MS
-      )
-        .then(async (res) => {
-          if (res.status === 429) {
-            rateLimited = true;
-            return;
-          }
-          if (res.ok && (res.headers.get('content-type') || '').includes('application/json')) {
-            const json = await res.json();
-            reviewDecision = parseSidebarPartialJson(json);
-            sidebarOk = true;
-          }
-        })
-        .catch(() => {})
-    );
-  }
+  await Promise.all([
+    fetchBodyWithTimeout(
+      `${pr.url}/checks`,
+      { method: 'GET', credentials: 'include', headers: { Accept: 'application/json' } },
+      { mode: 'json', timeoutMs }
+    )
+      .then((res) => {
+        if (res.status === 429) {
+          rateLimited = true;
+          return;
+        }
+        if (res.ok && res.json && !res.jsonError) {
+          ciStatus = parseChecksRouteJson(res.json);
+          checksOk = true;
+        }
+      })
+      .catch(() => {}),
+    fetchBodyWithTimeout(
+      `${pr.url}/partials/sidebar`,
+      { method: 'GET', credentials: 'include', headers: { Accept: 'application/json' } },
+      { mode: 'json', timeoutMs }
+    )
+      .then((res) => {
+        if (res.status === 429) {
+          rateLimited = true;
+          return;
+        }
+        if (res.ok && res.json && !res.jsonError) {
+          reviewDecision = parseSidebarPartialJson(res.json);
+          sidebarOk = true;
+        }
+      })
+      .catch(() => {}),
+  ]);
 
-  await Promise.all(tasks);
   return { ciStatus, reviewDecision, ok: checksOk && sidebarOk, rateLimited };
 }
 
 /**
- * Optionally enrich session-mode PRs with CI and review status AFTER tab
- * reconciliation. Uses low concurrency (2), short timeouts, never caches
- * failed requests, and stops early on 429 rate-limit responses.
+ * Sole owner of session-mode CI & review status caching and freshness.
+ * Retains fresh cached entries in `statusCache`, refreshes both endpoints
+ * whenever an entry expires (e.g. pending CI after 90s), never caches failed
+ * fetches, and stops early on HTTP 429.
  */
-export async function enrichSessionPrStatuses(prs, statusCache = {}) {
-  const now = Date.now();
+export async function enrichSessionPrStatuses(
+  prs,
+  statusCache = {},
+  { now = Date.now(), timeoutMs = ENRICH_TIMEOUT_MS } = {}
+) {
   const nextCache = {};
   const toFetch = [];
   const enriched = (prs || []).map((pr) => ({ ...pr }));
 
   for (const pr of enriched) {
-    if (pr.ciStatus && pr.reviewDecision) continue;
     const versionKey = pr.updatedAt || pr.createdAt || null;
     const cached = statusCache[pr.key];
-    const age = cached ? now - (cached.fetchedAt || 0) : Infinity;
-    const ttl = cached?.ciStatus === 'PENDING' ? PENDING_CACHE_TTL_MS : STATUS_CACHE_TTL_MS;
 
-    if (cached && cached.versionKey === versionKey && age < ttl) {
-      pr.ciStatus = pr.ciStatus || cached.ciStatus || null;
-      pr.reviewDecision = pr.reviewDecision || cached.reviewDecision || null;
+    if (isStatusCacheEntryFresh(cached, versionKey, now)) {
+      pr.ciStatus = cached.ciStatus ?? null;
+      pr.reviewDecision = cached.reviewDecision ?? null;
       nextCache[pr.key] = cached;
     } else {
       toFetch.push(pr);
@@ -458,14 +472,14 @@ export async function enrichSessionPrStatuses(prs, statusCache = {}) {
     const batch = toFetch.slice(i, i + CONCURRENCY);
     await Promise.all(
       batch.map(async (pr) => {
-        const res = await fetchSinglePrStatus(pr);
+        const res = await fetchSinglePrStatus(pr, { timeoutMs });
         if (res.rateLimited) {
           hitRateLimit = true;
           return;
         }
-        pr.ciStatus = res.ciStatus;
-        pr.reviewDecision = res.reviewDecision;
         if (res.ok) {
+          pr.ciStatus = res.ciStatus;
+          pr.reviewDecision = res.reviewDecision;
           nextCache[pr.key] = {
             versionKey: pr.updatedAt || pr.createdAt || null,
             ciStatus: res.ciStatus,
@@ -491,7 +505,7 @@ export async function testGitHubToken(token) {
   }
 
   try {
-    const resp = await fetchWithTimeout('https://api.github.com/graphql', {
+    const resp = await fetchBodyWithTimeout('https://api.github.com/graphql', {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${trimmed}`,
@@ -514,11 +528,11 @@ export async function testGitHubToken(token) {
     if (resp.status === 403) {
       return { ok: false, error: 'Token lacks required access or SSO authorization (403).' };
     }
-    if (!resp.ok) {
+    if (!resp.ok || resp.jsonError || !resp.json) {
       return { ok: false, error: `GitHub API returned HTTP ${resp.status}.` };
     }
 
-    const json = await resp.json();
+    const json = resp.json;
     if (Array.isArray(json.errors) && json.errors.length > 0) {
       return {
         ok: false,

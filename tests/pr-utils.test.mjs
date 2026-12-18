@@ -67,6 +67,7 @@ test('manifest.json is valid Side Panel-only MV3 config and all assets exist', (
   const manifest = JSON.parse(fs.readFileSync(path.join(root, 'manifest.json'), 'utf8'));
 
   assert.equal(manifest.manifest_version, 3);
+  assert.equal(manifest.permissions.includes('tabs'), false);
   assert.equal(manifest.permissions.includes('tabGroups'), false);
   assert.equal(manifest.permissions.includes('offscreen'), false);
   assert.equal(manifest.permissions.includes('sidePanel'), true);
@@ -264,6 +265,33 @@ test('mergeAndFilterPrs deduplicates, merges reasons, filters drafts/muted, and 
   );
   assert.equal(updatedRes.activePrs.length, 1);
   assert.deepEqual(updatedRes.resurfacedKeys, ['acme/app#3']);
+});
+
+test('derivePrViews reorders PRs immediately when sortOrder changes', () => {
+  const prs = [
+    {
+      key: 'acme/app#1',
+      repoFullName: 'acme/app',
+      number: 1,
+      title: 'Older review request',
+      reasons: ['reviewRequested'],
+      updatedAt: '2026-12-10T10:00:00Z',
+    },
+    {
+      key: 'acme/app#2',
+      repoFullName: 'acme/app',
+      number: 2,
+      title: 'Newer authored PR',
+      reasons: ['authored'],
+      updatedAt: '2026-12-18T10:00:00Z',
+    },
+  ];
+
+  const byPriority = derivePrViews(prs, { sortOrder: 'priority', groupStackedPrs: false }, {});
+  assert.deepEqual(byPriority.activePrs.map((p) => p.number), [1, 2]);
+
+  const byUpdated = derivePrViews(prs, { sortOrder: 'updated', groupStackedPrs: false }, {});
+  assert.deepEqual(byUpdated.activePrs.map((p) => p.number), [2, 1]);
 });
 
 test('groupPrsIntoStacks chains same-repo branches and ignores unrelated fork branches', () => {

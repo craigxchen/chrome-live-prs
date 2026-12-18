@@ -263,16 +263,10 @@ body {
 .pr-item {
   display: flex;
   align-items: flex-start;
-  gap: 8px;
-  padding: 7px 8px;
+  gap: 2px;
   border-radius: 8px;
-  cursor: pointer;
   transition: background 0.12s;
-  text-align: left;
-  border: none;
-  background: transparent;
   width: 100%;
-  color: inherit;
   position: relative;
 }
 
@@ -282,6 +276,29 @@ body {
 
 .pr-item.is-active {
   background: var(--bg-active);
+}
+
+.pr-open-btn {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 7px 6px 7px 8px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  flex: 1;
+  min-width: 0;
+  font: inherit;
+  border-radius: 8px;
+}
+
+.pr-open-btn:focus-visible,
+.pr-mute-btn:focus-visible,
+.stack-header:focus-visible {
+  outline: 1.5px solid var(--accent);
+  outline-offset: -1.5px;
 }
 
 .pr-state-icon {
@@ -297,18 +314,6 @@ body {
 
 .pr-state-icon.draft {
   color: var(--text-muted);
-}
-
-.pr-state-icon.approved {
-  color: var(--green);
-}
-
-.pr-state-icon.changes {
-  color: var(--red);
-}
-
-.pr-state-icon.review-me {
-  color: var(--purple);
 }
 
 .pr-main {
@@ -375,7 +380,7 @@ body {
   align-items: center;
   gap: 4px;
   flex-shrink: 0;
-  margin-top: 1px;
+  padding: 7px 6px 0 0;
 }
 
 .status-indicators {
@@ -553,8 +558,12 @@ body {
   display: none;
 }
 
-.stack-children .pr-item {
-  padding: 6px 8px 6px 10px;
+.stack-children .pr-item .pr-open-btn {
+  padding: 6px 6px 6px 10px;
+}
+
+.stack-children .pr-item .pr-right {
+  padding-top: 6px;
 }
 
 .stack-pos {
