@@ -571,6 +571,130 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
+/* Provider Sections (GitHub priority on top, GitLab below) */
+.provider-section {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.provider-section + .provider-section {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.provider-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
+  padding: 4px 8px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.12s, color 0.12s;
+}
+
+.provider-header:hover {
+  background: var(--bg-hover);
+  color: var(--text-secondary);
+}
+
+.provider-header:focus-visible {
+  outline: 1.5px solid var(--accent);
+  outline-offset: -1.5px;
+}
+
+.provider-header-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.provider-chevron {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 11px;
+  height: 11px;
+  transition: transform 0.14s ease;
+  flex-shrink: 0;
+}
+
+.provider-section.collapsed .provider-chevron {
+  transform: rotate(-90deg);
+}
+
+.provider-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+}
+
+.provider-icon.gitlab {
+  color: #e24329;
+}
+
+.provider-title {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+}
+
+.provider-count {
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.provider-body {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.provider-section.collapsed .provider-body {
+  display: none;
+}
+
+.provider-notice {
+  margin: 3px 6px 4px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: var(--bg-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.provider-notice.is-error {
+  background: var(--red-soft);
+}
+
+.provider-notice-text {
+  font-size: 11px;
+  line-height: 1.36;
+  color: var(--text-secondary);
+}
+
+.provider-notice-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
 /* Empty state */
 .empty-state {
   padding: 36px 14px;

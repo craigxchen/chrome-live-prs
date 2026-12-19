@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Live Pull Requests",
-  "version": "2.0.0",
-  "description": "Arc-style Live Pull Requests sidebar for Google Chrome — auto-syncs your open GitHub PRs with collapsible stacks and live CI/review status.",
+  "version": "2.1.0",
+  "description": "Arc-style Live Pull Requests sidebar for Google Chrome — auto-syncs your open GitHub PRs and GitLab MRs with collapsible stacks and live CI/review status.",
   "permissions": [
     "alarms",
     "storage",
@@ -10,7 +10,11 @@
   ],
   "host_permissions": [
     "https://github.com/*",
-    "https://api.github.com/*"
+    "https://api.github.com/*",
+    "https://gitlab.com/*"
+  ],
+  "optional_host_permissions": [
+    "https://*/*"
   ],
   "background": {
     "service_worker": "src/background.js",

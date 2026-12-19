@@ -10,6 +10,8 @@ export const DEFAULT_SETTINGS = {
   resurfaceDismissedOnUpdate: true,
   sortOrder: 'priority',
   showBadge: true,
+  gitlabEnabled: true,
+  gitlabUrl: 'https://gitlab.com',
 };
 
 const BOOLEAN_SETTING_KEYS = [
@@ -21,9 +23,41 @@ const BOOLEAN_SETTING_KEYS = [
   'groupStackedPrs',
   'resurfaceDismissedOnUpdate',
   'showBadge',
+  'gitlabEnabled',
 ];
 
 const PR_URL_RE = /^https?:\/\/github\.com\/([^/?#]+)\/([^/?#]+)\/pull\/(\d+)(?:\/.*)?$/i;
+const GITLAB_MR_PATH_RE = /^\/(.+?)(?:\/-)?\/merge_requests\/(\d+)(?:\/.*)?$/i;
+const DEFAULT_GITLAB_ORIGIN = 'https://gitlab.com';
+
+export function getItemProvider(item) {
+  return item?.provider === 'gitlab' ? 'gitlab' : 'github';
+}
+
+/**
+ * Validate and normalize a GitLab instance URL to its HTTPS origin
+ * (e.g. `https://gitlab.com` or `https://gitlab.example.com`).
+ */
+export function normalizeGitLabOrigin(rawUrl) {
+  const trimmed = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+  if (!trimmed) {
+    return { ok: true, origin: DEFAULT_GITLAB_ORIGIN };
+  }
+  const withScheme = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  let parsed;
+  try {
+    parsed = new URL(withScheme);
+  } catch {
+    return { ok: false, error: 'Enter a valid GitLab host URL (e.g. https://gitlab.com).' };
+  }
+  if (parsed.protocol !== 'https:') {
+    return { ok: false, error: 'GitLab URL must use https://.' };
+  }
+  if (!parsed.hostname || !parsed.hostname.includes('.')) {
+    return { ok: false, error: 'Enter a valid GitLab domain (e.g. https://gitlab.com).' };
+  }
+  return { ok: true, origin: parsed.origin.toLowerCase() };
+}
 const CONFLICTING_QUERY_PATTERNS = [
   { re: /(?:^|\s)(?:is|state):(?:closed|merged)(?=\s|$)/i, reason: 'Filter cannot include is:closed or is:merged (only open PRs are tracked).' },
   { re: /(?:^|\s)(?:is|type):issue(?=\s|$)/i, reason: 'Filter cannot include is:issue (only pull requests are tracked).' },
@@ -74,6 +108,16 @@ export function sanitizeSettingsPatch(patch, current = DEFAULT_SETTINGS) {
     next.sortOrder = patch.sortOrder;
   }
 
+  if ('gitlabUrl' in patch && typeof patch.gitlabUrl === 'string') {
+    const normalized = normalizeGitLabOrigin(patch.gitlabUrl);
+    if (normalized.ok) {
+      next.gitlabUrl = normalized.origin;
+    }
+  } else {
+    const normalized = normalizeGitLabOrigin(next.gitlabUrl);
+    next.gitlabUrl = normalized.ok ? normalized.origin : DEFAULT_GITLAB_ORIGIN;
+  }
+
   return next;
 }
 
@@ -109,6 +153,58 @@ export function parsePrUrl(rawUrl) {
     number,
     canonicalUrl: `https://github.com/${owner}/${repo}/pull/${number}`,
   };
+}
+
+/**
+ * Normalize a GitLab merge request URL (including nested subgroups, /diffs,
+ * /commits, /pipelines, query strings, and hash fragments) for a configured origin.
+ */
+export function parseGitLabMrUrl(rawUrl, expectedOrigin = DEFAULT_GITLAB_ORIGIN) {
+  if (!rawUrl || typeof rawUrl !== 'string') return null;
+  const normOrigin = normalizeGitLabOrigin(expectedOrigin);
+  if (!normOrigin.ok) return null;
+
+  let parsed;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    return null;
+  }
+  if (parsed.origin.toLowerCase() !== normOrigin.origin) return null;
+
+  const match = parsed.pathname.match(GITLAB_MR_PATH_RE);
+  if (!match) return null;
+
+  const projectPath = match[1].replace(/^\/+|\/+$/g, '');
+  const number = Number.parseInt(match[2], 10);
+  if (!projectPath || !projectPath.includes('/') || !Number.isFinite(number) || number <= 0) {
+    return null;
+  }
+
+  const segments = projectPath.split('/');
+  const repo = segments[segments.length - 1];
+  const owner = segments.slice(0, -1).join('/');
+  return {
+    provider: 'gitlab',
+    key: `gitlab:${parsed.host.toLowerCase()}:${projectPath.toLowerCase()}!${number}`,
+    owner,
+    repo,
+    repoFullName: projectPath,
+    number,
+    canonicalUrl: `${normOrigin.origin}/${projectPath}/-/merge_requests/${number}`,
+  };
+}
+
+/**
+ * Parse either a GitHub PR URL or a GitLab MR URL (when `gitlabOrigin` is set).
+ */
+export function parseItemUrl(rawUrl, { gitlabOrigin = null } = {}) {
+  const gh = parsePrUrl(rawUrl);
+  if (gh) return { provider: 'github', ...gh };
+  if (gitlabOrigin) {
+    return parseGitLabMrUrl(rawUrl, gitlabOrigin);
+  }
+  return null;
 }
 
 /**
@@ -159,6 +255,97 @@ export function normalizeCiStatus(rawState) {
   if (s === 'FAILURE' || s === 'ERROR') return 'FAILURE';
   if (s === 'PENDING' || s === 'EXPECTED') return 'PENDING';
   return null;
+}
+
+export function normalizeGitLabPipelineStatus(rawStatus) {
+  if (!rawStatus || typeof rawStatus !== 'string') return null;
+  const s = rawStatus.toLowerCase();
+  if (s === 'success') return 'SUCCESS';
+  if (s === 'failed' || s === 'canceled') return 'FAILURE';
+  if (
+    s === 'running' ||
+    s === 'pending' ||
+    s === 'created' ||
+    s === 'waiting_for_resource' ||
+    s === 'preparing' ||
+    s === 'scheduled'
+  ) {
+    return 'PENDING';
+  }
+  return null;
+}
+
+/**
+ * Strictly parse a GitLab REST API v4 `/api/v4/merge_requests` array.
+ */
+export function parseGitLabMergeRequests(rawList, reason, origin = DEFAULT_GITLAB_ORIGIN) {
+  if (!Array.isArray(rawList)) {
+    return { valid: false, error: 'Unrecognized GitLab merge requests payload.' };
+  }
+  const norm = normalizeGitLabOrigin(origin);
+  if (!norm.ok) {
+    return { valid: false, error: norm.error };
+  }
+
+  const items = [];
+  const seen = new Set();
+
+  for (const mr of rawList) {
+    if (!mr || typeof mr !== 'object') continue;
+    if (String(mr.state || '').toLowerCase() !== 'opened') continue;
+
+    const parsed = parseGitLabMrUrl(mr.web_url, norm.origin);
+    if (!parsed || seen.has(parsed.key)) continue;
+    seen.add(parsed.key);
+
+    const title = typeof mr.title === 'string' && mr.title.trim()
+      ? mr.title.trim()
+      : `MR !${parsed.number}`;
+    const isDraft = Boolean(
+      mr.draft || mr.work_in_progress || /^(?:draft|wip)\s*[:[\]-]/i.test(title)
+    );
+
+    const projectId = Number(mr.project_id);
+    const sourceProjectId = Number(mr.source_project_id);
+    const targetProjectId = Number(mr.target_project_id);
+    const headRepoFullName =
+      Number.isFinite(sourceProjectId) &&
+      Number.isFinite(targetProjectId) &&
+      sourceProjectId !== targetProjectId
+        ? `fork:${sourceProjectId}`
+        : parsed.repoFullName;
+
+    const ciFromPipeline = normalizeGitLabPipelineStatus(
+      mr.head_pipeline?.status || mr.pipeline?.status || null
+    );
+    const ciStatus =
+      ciFromPipeline ||
+      (mr.detailed_merge_status === 'ci_still_running' ? 'PENDING' : null);
+
+    items.push({
+      provider: 'gitlab',
+      projectId: Number.isFinite(projectId) && projectId > 0 ? projectId : null,
+      key: parsed.key,
+      owner: parsed.owner,
+      repo: parsed.repo,
+      repoFullName: parsed.repoFullName,
+      number: parsed.number,
+      title,
+      url: parsed.canonicalUrl,
+      author: mr.author?.username || '',
+      baseRefName: mr.target_branch || null,
+      headRefName: mr.source_branch || null,
+      headRepoFullName,
+      isDraft,
+      reviewDecision: null,
+      ciStatus,
+      createdAt: mr.created_at || null,
+      updatedAt: mr.updated_at || null,
+      reasons: [reason],
+    });
+  }
+
+  return { valid: true, items };
 }
 
 export function normalizeReviewDecision(rawDecision) {
@@ -224,6 +411,7 @@ export function parseGraphQLSearchPage(payload, reason) {
         : null);
 
     items.push({
+      provider: 'github',
       key: parsed.key,
       owner: parsed.owner,
       repo: parsed.repo,
@@ -312,6 +500,7 @@ export function parseBlackbirdSearchJson(payload, reason) {
     const updatedAt = node.updated_at || node.updatedAt || null;
 
     items.push({
+      provider: 'github',
       key: parsed.key,
       owner: parsed.owner,
       repo: parsed.repo,
@@ -833,6 +1022,8 @@ export function mergePrBuckets(buckets, settings) {
         existing.baseRefName = existing.baseRefName || pr.baseRefName || null;
         existing.headRefName = existing.headRefName || pr.headRefName || null;
         existing.headRepoFullName = existing.headRepoFullName || pr.headRepoFullName || null;
+        existing.projectId = existing.projectId || pr.projectId || null;
+        existing.provider = existing.provider || pr.provider || 'github';
         existing.updatedAt = existing.updatedAt || pr.updatedAt || null;
         existing.createdAt = existing.createdAt || pr.createdAt || null;
         if (
@@ -879,7 +1070,12 @@ export function derivePrViews(allPrs, settings, rawMuted = {}) {
     }
   }
 
-  const activePrs = s.groupStackedPrs ? orderPrsWithStacks(activeRaw) : activeRaw;
+  const githubActive = activeRaw.filter((pr) => getItemProvider(pr) === 'github');
+  const gitlabActive = activeRaw.filter((pr) => getItemProvider(pr) === 'gitlab');
+
+  const orderedGithub = s.groupStackedPrs ? orderPrsWithStacks(githubActive) : githubActive;
+  const orderedGitlab = s.groupStackedPrs ? orderPrsWithStacks(gitlabActive) : gitlabActive;
+  const activePrs = [...orderedGithub, ...orderedGitlab];
   return { activePrs, mutedPrs, resurfacedKeys };
 }
 

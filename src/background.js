@@ -5,10 +5,17 @@ import {
   testGitHubToken,
 } from './github.js';
 import {
+  enrichGitLabMrStatuses,
+  fetchOpenGitLabMergeRequests,
+  isGitLabStatusCacheEntryFresh,
+  testGitLabToken,
+} from './gitlab.js';
+import {
   DEFAULT_SETTINGS,
   derivePrViews,
+  normalizeGitLabOrigin,
   normalizeMutedMap,
-  parsePrUrl,
+  parseItemUrl,
   sanitizeSettingsPatch,
   validateExtraQuery,
 } from './pr-utils.js';
@@ -17,14 +24,16 @@ const SYNC_ALARM_NAME = 'live-prs-sync';
 const DEBOUNCE_ALARM_NAME = 'live-prs-debounced-sync';
 const MAX_DISMISSALS_PER_VIEWER = 200;
 const DISMISSAL_MAX_AGE_MS = 90 * 24 * 60 * 60 * 1000;
-const AUTH_FAILURE_CODES = new Set(['NOT_LOGGED_IN', 'INVALID_TOKEN']);
+const AUTH_FAILURE_CODES = new Set(['NOT_LOGGED_IN', 'INVALID_TOKEN', 'MISSING_PERMISSION']);
 
 const STORAGE_KEYS = {
   SETTINGS: 'settings',
   TOKEN: 'githubToken',
+  GITLAB_TOKEN: 'gitlabToken',
   LAST_SYNC: 'lastSync',
   DISMISSALS: 'dismissalsByViewer',
   STATUS_CACHE: 'statusCacheByViewer',
+  GITLAB_STATUS_CACHE: 'gitlabStatusCacheByViewer',
   LEGACY_MUTED: 'mutedKeys',
   LEGACY_STATE: 'state',
 };
@@ -38,6 +47,14 @@ const DEFAULT_LAST_SYNC = {
   error: null,
   errorCode: null,
   debug: null,
+  gitlabPrs: [],
+  gitlabViewerLogin: null,
+  gitlabAuthMode: 'session',
+  gitlabOrigin: 'https://gitlab.com',
+  gitlabTruncated: false,
+  gitlabError: null,
+  gitlabErrorCode: null,
+  gitlabDebug: null,
 };
 
 let mutationQueue = Promise.resolve();
@@ -54,10 +71,16 @@ let pendingForceRefresh = false;
 
 // --- Storage Accessors ---
 
-async function readSettingsAndToken() {
-  const res = await chrome.storage.local.get([STORAGE_KEYS.SETTINGS, STORAGE_KEYS.TOKEN]);
+async function readSettingsAndTokens() {
+  const res = await chrome.storage.local.get([
+    STORAGE_KEYS.SETTINGS,
+    STORAGE_KEYS.TOKEN,
+    STORAGE_KEYS.GITLAB_TOKEN,
+  ]);
   const rawSettings = res[STORAGE_KEYS.SETTINGS] || {};
   let token = typeof res[STORAGE_KEYS.TOKEN] === 'string' ? res[STORAGE_KEYS.TOKEN] : '';
+  const gitlabToken =
+    typeof res[STORAGE_KEYS.GITLAB_TOKEN] === 'string' ? res[STORAGE_KEYS.GITLAB_TOKEN] : '';
 
   if (!token && typeof rawSettings.githubToken === 'string' && rawSettings.githubToken.trim()) {
     token = rawSettings.githubToken.trim();
@@ -66,12 +89,13 @@ async function readSettingsAndToken() {
       [STORAGE_KEYS.SETTINGS]: cleaned,
       [STORAGE_KEYS.TOKEN]: token,
     });
-    return { settings: cleaned, token };
+    return { settings: cleaned, token, gitlabToken: gitlabToken.trim() };
   }
 
   return {
     settings: sanitizeSettingsPatch(rawSettings, DEFAULT_SETTINGS),
     token: token.trim(),
+    gitlabToken: gitlabToken.trim(),
   };
 }
 
@@ -100,34 +124,37 @@ async function writeLastSync(patch) {
   return next;
 }
 
-async function replaceLastSync(patch = {}) {
-  const next = { ...DEFAULT_LAST_SYNC, ...patch };
-  await chrome.storage.local.set({ [STORAGE_KEYS.LAST_SYNC]: next });
-  return next;
-}
-
 function viewerBucketKey(viewerLogin) {
   return viewerLogin ? viewerLogin.toLowerCase() : '_default';
 }
 
-async function readDismissals(viewerLogin) {
+function gitlabBucketKey(origin, viewerLogin) {
+  const norm = normalizeGitLabOrigin(origin);
+  const resolvedOrigin = norm.ok ? norm.origin : 'https://gitlab.com';
+  return `gitlab:${resolvedOrigin}:${viewerBucketKey(viewerLogin)}`;
+}
+
+function isGitLabItemKey(key) {
+  return typeof key === 'string' && key.startsWith('gitlab:');
+}
+
+async function readDismissals(bucketKey, { allowLegacy = false } = {}) {
   const res = await chrome.storage.local.get([
     STORAGE_KEYS.DISMISSALS,
     STORAGE_KEYS.LEGACY_MUTED,
   ]);
   const byViewer = res[STORAGE_KEYS.DISMISSALS];
-  const key = viewerBucketKey(viewerLogin);
 
-  if (byViewer && typeof byViewer === 'object' && byViewer[key]) {
-    return normalizeMutedMap(byViewer[key]);
+  if (byViewer && typeof byViewer === 'object' && byViewer[bucketKey]) {
+    return normalizeMutedMap(byViewer[bucketKey]);
   }
-  if (res[STORAGE_KEYS.LEGACY_MUTED] && (!byViewer || !byViewer[key])) {
+  if (allowLegacy && res[STORAGE_KEYS.LEGACY_MUTED] && (!byViewer || !byViewer[bucketKey])) {
     return normalizeMutedMap(res[STORAGE_KEYS.LEGACY_MUTED]);
   }
   return {};
 }
 
-async function writeDismissals(viewerLogin, map) {
+async function writeDismissals(bucketKey, map) {
   const now = Date.now();
   const normalized = normalizeMutedMap(map);
   const entries = Object.entries(normalized)
@@ -138,7 +165,7 @@ async function writeDismissals(viewerLogin, map) {
   const pruned = Object.fromEntries(entries);
   const res = await chrome.storage.local.get(STORAGE_KEYS.DISMISSALS);
   const byViewer = { ...(res[STORAGE_KEYS.DISMISSALS] || {}) };
-  byViewer[viewerBucketKey(viewerLogin)] = pruned;
+  byViewer[bucketKey] = pruned;
   await chrome.storage.local.set({ [STORAGE_KEYS.DISMISSALS]: byViewer });
   return pruned;
 }
@@ -157,19 +184,49 @@ async function writeStatusCache(viewerLogin, cache) {
   await chrome.storage.local.set({ [STORAGE_KEYS.STATUS_CACHE]: byViewer });
 }
 
-// --- Open / Active GitHub Tab Awareness (uses host_permissions only — no "tabs" permission!) ---
+async function readGitLabStatusCache(origin, viewerLogin) {
+  const res = await chrome.storage.local.get(STORAGE_KEYS.GITLAB_STATUS_CACHE);
+  const byViewer = res[STORAGE_KEYS.GITLAB_STATUS_CACHE];
+  const key = gitlabBucketKey(origin, viewerLogin);
+  return byViewer && typeof byViewer[key] === 'object' ? byViewer[key] : {};
+}
 
-async function getOpenTabSnapshot() {
+async function writeGitLabStatusCache(origin, viewerLogin, cache) {
+  const res = await chrome.storage.local.get(STORAGE_KEYS.GITLAB_STATUS_CACHE);
+  const byViewer = { ...(res[STORAGE_KEYS.GITLAB_STATUS_CACHE] || {}) };
+  byViewer[gitlabBucketKey(origin, viewerLogin)] = cache || {};
+  await chrome.storage.local.set({ [STORAGE_KEYS.GITLAB_STATUS_CACHE]: byViewer });
+}
+
+async function hasHostPermission(origin) {
+  if (origin === 'https://gitlab.com' || origin === 'https://github.com') return true;
   try {
-    const [ghTabs, focusedWin] = await Promise.all([
-      chrome.tabs.query({ url: 'https://github.com/*' }),
+    return await chrome.permissions.contains({ origins: [`${origin}/*`] });
+  } catch {
+    return false;
+  }
+}
+
+// --- Open / Active Tab Awareness (uses host_permissions only — no "tabs" permission!) ---
+
+async function getOpenTabSnapshot(settings = null) {
+  try {
+    const resolvedSettings = settings || (await readSettingsAndTokens()).settings;
+    const gitlabOrigin = resolvedSettings.gitlabEnabled ? resolvedSettings.gitlabUrl : null;
+    const patterns = ['https://github.com/*'];
+    if (gitlabOrigin && (await hasHostPermission(gitlabOrigin))) {
+      patterns.push(`${gitlabOrigin}/*`);
+    }
+
+    const [tabs, focusedWin] = await Promise.all([
+      chrome.tabs.query({ url: patterns }).catch(() => []),
       chrome.windows.getLastFocused({ windowTypes: ['normal'] }).catch(() => null),
     ]);
     const openPrKeys = new Set();
     let activePrKey = null;
 
-    for (const tab of ghTabs) {
-      const parsed = parsePrUrl(tab.url || tab.pendingUrl || '');
+    for (const tab of tabs) {
+      const parsed = parseItemUrl(tab.url || tab.pendingUrl || '', { gitlabOrigin });
       if (!parsed) continue;
       openPrKeys.add(parsed.key);
       if (tab.active && focusedWin && tab.windowId === focusedWin.id) {
@@ -182,10 +239,17 @@ async function getOpenTabSnapshot() {
   }
 }
 
-async function focusOrOpenPr(pr, { background = false } = {}) {
-  const ghTabs = await chrome.tabs.query({ url: 'https://github.com/*' });
-  const existing = ghTabs.find((t) => {
-    const parsed = parsePrUrl(t.url || t.pendingUrl || '');
+async function focusOrOpenPr(pr, { background = false, gitlabOrigin = null } = {}) {
+  let originPattern = 'https://github.com/*';
+  try {
+    originPattern = `${new URL(pr.url).origin}/*`;
+  } catch {
+    // Default to github.com
+  }
+
+  const tabs = await chrome.tabs.query({ url: originPattern }).catch(() => []);
+  const existing = tabs.find((t) => {
+    const parsed = parseItemUrl(t.url || t.pendingUrl || '', { gitlabOrigin });
     return parsed?.key === pr.key;
   });
 
@@ -223,17 +287,28 @@ async function focusOrOpenPr(pr, { background = false } = {}) {
 // --- Derived UI State & Badge ---
 
 async function buildUiPayload() {
-  const [{ settings, token }, lastSync, tabSnap] = await Promise.all([
-    readSettingsAndToken(),
+  const [{ settings, token, gitlabToken }, lastSync] = await Promise.all([
+    readSettingsAndTokens(),
     readLastSync(),
-    getOpenTabSnapshot(),
   ]);
-  const dismissals = await readDismissals(lastSync.viewerLogin);
-  const { activePrs, mutedPrs } = derivePrViews(lastSync.allPrs, settings, dismissals);
+  const [tabSnap, ghDismissals, glDismissals] = await Promise.all([
+    getOpenTabSnapshot(settings),
+    readDismissals(viewerBucketKey(lastSync.viewerLogin), { allowLegacy: true }),
+    settings.gitlabEnabled
+      ? readDismissals(gitlabBucketKey(settings.gitlabUrl, lastSync.gitlabViewerLogin))
+      : Promise.resolve({}),
+  ]);
+
+  const combinedAll = settings.gitlabEnabled
+    ? [...(lastSync.allPrs || []), ...(lastSync.gitlabPrs || [])]
+    : [...(lastSync.allPrs || [])];
+  const mergedDismissals = { ...ghDismissals, ...glDismissals };
+  const { activePrs, mutedPrs } = derivePrViews(combinedAll, settings, mergedDismissals);
 
   return {
     settings,
     hasToken: Boolean(token),
+    hasGitLabToken: Boolean(gitlabToken),
     state: {
       prs: activePrs,
       mutedPrs,
@@ -247,6 +322,13 @@ async function buildUiPayload() {
       error: lastSync.error,
       errorCode: lastSync.errorCode,
       syncDebug: lastSync.debug,
+      gitlabMode: gitlabToken ? 'token' : 'session',
+      gitlabViewerLogin: lastSync.gitlabViewerLogin,
+      gitlabOrigin: settings.gitlabUrl,
+      gitlabTruncated: Boolean(lastSync.gitlabTruncated),
+      gitlabError: settings.gitlabEnabled ? lastSync.gitlabError : null,
+      gitlabErrorCode: settings.gitlabEnabled ? lastSync.gitlabErrorCode : null,
+      gitlabDebug: settings.gitlabEnabled ? lastSync.gitlabDebug : null,
     },
   };
 }
@@ -257,11 +339,13 @@ async function updateBadge(settings, uiState) {
     return;
   }
 
-  if (
+  const ghHardError =
     uiState.errorCode === 'NOT_LOGGED_IN' ||
     uiState.errorCode === 'INVALID_TOKEN' ||
-    uiState.errorCode === 'INVALID_QUERY'
-  ) {
+    uiState.errorCode === 'INVALID_QUERY';
+  const glHealthy = settings.gitlabEnabled && !uiState.gitlabError;
+
+  if (ghHardError && !glHealthy) {
     await chrome.action.setBadgeText({ text: '!' });
     await chrome.action.setBadgeBackgroundColor({ color: '#EF4444' });
     return;
@@ -319,92 +403,227 @@ async function ensureSyncAlarm(settings, { forceReset = false } = {}) {
 
 // --- Single Coordinated Sync Pipeline ---
 
+async function fetchGitLabProvider(settings, gitlabToken) {
+  const norm = normalizeGitLabOrigin(settings.gitlabUrl);
+  if (!norm.ok) {
+    const err = new Error(norm.error);
+    err.code = 'INVALID_URL';
+    throw err;
+  }
+  const allowed = await hasHostPermission(norm.origin);
+  if (!allowed) {
+    const err = new Error(
+      `Grant Chrome host permission for ${new URL(norm.origin).host} in Settings to sync GitLab.`
+    );
+    err.code = 'MISSING_PERMISSION';
+    throw err;
+  }
+  return fetchOpenGitLabMergeRequests(settings, { token: gitlabToken });
+}
+
 async function executeSyncOnce(targetGeneration, { forceRefresh = false } = {}) {
-  const { settings, token } = await readSettingsAndToken();
+  const { settings, token, gitlabToken } = await readSettingsAndTokens();
   if (!settings.enabled) {
     return;
   }
 
   broadcastUiState().catch(() => {});
 
-  const fetched = await fetchOpenPullRequests(settings, { token });
+  const [ghSettled, glSettled] = await Promise.allSettled([
+    fetchOpenPullRequests(settings, { token }),
+    settings.gitlabEnabled
+      ? fetchGitLabProvider(settings, gitlabToken)
+      : Promise.resolve(null),
+  ]);
 
-  let activePrsForEnrich = [];
-  let shouldEnrich = false;
+  let activeGhForEnrich = [];
+  let shouldEnrichGh = false;
+  let ghViewerForEnrich = null;
+
+  let activeGlForEnrich = [];
+  let shouldEnrichGl = false;
+  let glViewerForEnrich = null;
+  let glOriginForEnrich = settings.gitlabUrl;
 
   await withMutationLock(async () => {
     // Recheck generation inside the lock so invalidated fetches never commit
     if (targetGeneration !== syncGeneration) return;
 
-    const { settings: curSettings } = await readSettingsAndToken();
+    const { settings: curSettings } = await readSettingsAndTokens();
     if (!curSettings.enabled) return;
 
-    const dismissals = await readDismissals(fetched.viewerLogin);
-
-    // Pre-hydrate only FRESH cached statuses/branches for instant first paint;
-    // skipped on manual forceRefresh so restacks and pushes update immediately.
-    let allPrs = fetched.allPrs;
-    if (fetched.mode === 'session' && !forceRefresh && allPrs.length > 0) {
-      const cache = await readStatusCache(fetched.viewerLogin);
-      const now = Date.now();
-      allPrs = allPrs.map((pr) => {
-        const versionKey = pr.updatedAt || pr.createdAt || null;
-        const c = cache[pr.key];
-        if (isStatusCacheEntryFresh(c, versionKey, now)) {
-          return {
-            ...pr,
-            ciStatus: c.ciStatus ?? null,
-            reviewDecision: c.reviewDecision ?? null,
-            baseRefName: c.baseRefName ?? pr.baseRefName ?? null,
-            headRefName: c.headRefName ?? pr.headRefName ?? null,
-            headRepoFullName: c.headRepoFullName ?? pr.headRepoFullName ?? null,
-            stackId: c.stackId ?? pr.stackId ?? null,
-            stackPosition: c.stackPosition ?? pr.stackPosition ?? null,
-            stackSize: c.stackSize ?? pr.stackSize ?? null,
-          };
-        }
-        return pr;
-      });
-    }
-
-    const { activePrs, resurfacedKeys } = derivePrViews(allPrs, curSettings, dismissals);
-
-    if (resurfacedKeys.length > 0) {
-      const nextDismissals = { ...dismissals };
-      for (const k of resurfacedKeys) delete nextDismissals[k];
-      await writeDismissals(fetched.viewerLogin, nextDismissals);
-    }
-
-    await replaceLastSync({
-      allPrs,
+    const prevSync = await readLastSync();
+    const patch = {
       lastSyncedAt: Date.now(),
-      viewerLogin: fetched.viewerLogin,
-      authMode: fetched.mode,
-      truncated: Boolean(fetched.truncated),
-      error: null,
-      errorCode: null,
-      debug: fetched.debug,
-    });
+    };
 
-    activePrsForEnrich = activePrs;
-    shouldEnrich = fetched.mode === 'session' && activePrs.length > 0;
+    // --- GitHub result ---
+    if (ghSettled.status === 'fulfilled') {
+      const fetched = ghSettled.value;
+      const ghBucket = viewerBucketKey(fetched.viewerLogin);
+      const ghDismissals = await readDismissals(ghBucket, { allowLegacy: true });
+
+      // Pre-hydrate only FRESH cached statuses/branches for instant first paint;
+      // skipped on manual forceRefresh so restacks and pushes update immediately.
+      let allPrs = fetched.allPrs;
+      if (fetched.mode === 'session' && !forceRefresh && allPrs.length > 0) {
+        const cache = await readStatusCache(fetched.viewerLogin);
+        const now = Date.now();
+        allPrs = allPrs.map((pr) => {
+          const versionKey = pr.updatedAt || pr.createdAt || null;
+          const c = cache[pr.key];
+          if (isStatusCacheEntryFresh(c, versionKey, now)) {
+            return {
+              ...pr,
+              ciStatus: c.ciStatus ?? null,
+              reviewDecision: c.reviewDecision ?? null,
+              baseRefName: c.baseRefName ?? pr.baseRefName ?? null,
+              headRefName: c.headRefName ?? pr.headRefName ?? null,
+              headRepoFullName: c.headRepoFullName ?? pr.headRepoFullName ?? null,
+              stackId: c.stackId ?? pr.stackId ?? null,
+              stackPosition: c.stackPosition ?? pr.stackPosition ?? null,
+              stackSize: c.stackSize ?? pr.stackSize ?? null,
+            };
+          }
+          return pr;
+        });
+      }
+
+      const { activePrs, resurfacedKeys } = derivePrViews(allPrs, curSettings, ghDismissals);
+      if (resurfacedKeys.length > 0) {
+        const nextDismissals = { ...ghDismissals };
+        for (const k of resurfacedKeys) delete nextDismissals[k];
+        await writeDismissals(ghBucket, nextDismissals);
+      }
+
+      patch.allPrs = allPrs;
+      patch.viewerLogin = fetched.viewerLogin;
+      patch.authMode = fetched.mode;
+      patch.truncated = Boolean(fetched.truncated);
+      patch.error = null;
+      patch.errorCode = null;
+      patch.debug = fetched.debug;
+
+      activeGhForEnrich = activePrs;
+      ghViewerForEnrich = fetched.viewerLogin;
+      shouldEnrichGh = fetched.mode === 'session' && activePrs.length > 0;
+    } else {
+      const err = ghSettled.reason;
+      const errorCode = err?.code || 'UNKNOWN_ERROR';
+      const errorMsg = err?.message || String(err);
+      patch.error = errorMsg;
+      patch.errorCode = errorCode;
+      if (AUTH_FAILURE_CODES.has(errorCode)) {
+        patch.allPrs = [];
+        patch.viewerLogin = null;
+        patch.authMode = token ? 'token' : 'session';
+        patch.truncated = false;
+        patch.debug = null;
+      }
+    }
+
+    // --- GitLab result ---
+    if (!curSettings.gitlabEnabled) {
+      patch.gitlabPrs = [];
+      patch.gitlabViewerLogin = null;
+      patch.gitlabAuthMode = gitlabToken ? 'token' : 'session';
+      patch.gitlabOrigin = curSettings.gitlabUrl;
+      patch.gitlabTruncated = false;
+      patch.gitlabError = null;
+      patch.gitlabErrorCode = null;
+      patch.gitlabDebug = null;
+    } else if (glSettled.status === 'fulfilled' && glSettled.value) {
+      const glFetched = glSettled.value;
+      const glBucket = gitlabBucketKey(glFetched.origin, glFetched.viewerLogin);
+      const glDismissals = await readDismissals(glBucket);
+
+      let gitlabPrs = glFetched.allPrs;
+      if (!forceRefresh && gitlabPrs.length > 0) {
+        const cache = await readGitLabStatusCache(glFetched.origin, glFetched.viewerLogin);
+        const now = Date.now();
+        gitlabPrs = gitlabPrs.map((mr) => {
+          const versionKey = mr.updatedAt || mr.createdAt || null;
+          const c = cache[mr.key];
+          if (isGitLabStatusCacheEntryFresh(c, versionKey, now)) {
+            return {
+              ...mr,
+              ciStatus: c.ciStatus ?? mr.ciStatus ?? null,
+              reviewDecision: c.reviewDecision ?? mr.reviewDecision ?? null,
+            };
+          }
+          return mr;
+        });
+      }
+
+      const { activePrs, resurfacedKeys } = derivePrViews(gitlabPrs, curSettings, glDismissals);
+      if (resurfacedKeys.length > 0) {
+        const nextDismissals = { ...glDismissals };
+        for (const k of resurfacedKeys) delete nextDismissals[k];
+        await writeDismissals(glBucket, nextDismissals);
+      }
+
+      patch.gitlabPrs = gitlabPrs;
+      patch.gitlabViewerLogin = glFetched.viewerLogin;
+      patch.gitlabAuthMode = glFetched.mode;
+      patch.gitlabOrigin = glFetched.origin;
+      patch.gitlabTruncated = Boolean(glFetched.truncated);
+      patch.gitlabError = null;
+      patch.gitlabErrorCode = null;
+      patch.gitlabDebug = glFetched.debug;
+
+      activeGlForEnrich = activePrs;
+      glViewerForEnrich = glFetched.viewerLogin;
+      glOriginForEnrich = glFetched.origin;
+      shouldEnrichGl = activePrs.length > 0;
+    } else if (glSettled.status === 'rejected') {
+      const err = glSettled.reason;
+      const errorCode = err?.code || 'UNKNOWN_ERROR';
+      const errorMsg = err?.message || String(err);
+      patch.gitlabOrigin = curSettings.gitlabUrl;
+      patch.gitlabError = errorMsg;
+      patch.gitlabErrorCode = errorCode;
+      if (AUTH_FAILURE_CODES.has(errorCode) || prevSync.gitlabOrigin !== curSettings.gitlabUrl) {
+        patch.gitlabPrs = [];
+        patch.gitlabViewerLogin = null;
+        patch.gitlabAuthMode = gitlabToken ? 'token' : 'session';
+        patch.gitlabTruncated = false;
+        patch.gitlabDebug = null;
+      }
+    }
+
+    await writeLastSync(patch);
   });
 
   if (targetGeneration !== syncGeneration) return;
 
-  if (shouldEnrich) {
-    const enrichPromise = enrichInBackground(
-      fetched.viewerLogin,
-      activePrsForEnrich,
-      targetGeneration,
-      { bypassCache: forceRefresh }
+  const enrichTasks = [];
+  if (shouldEnrichGh) {
+    enrichTasks.push(
+      enrichInBackground(ghViewerForEnrich, activeGhForEnrich, targetGeneration, {
+        bypassCache: forceRefresh,
+      }).catch(() => {})
     );
-    // On manual Refresh, wait for branch-chain & status enrichment so the spinner
-    // completes with the updated stack order and badges immediately.
+  }
+  if (shouldEnrichGl) {
+    enrichTasks.push(
+      enrichGitLabInBackground(
+        glOriginForEnrich,
+        glViewerForEnrich,
+        gitlabToken,
+        activeGlForEnrich,
+        targetGeneration,
+        { bypassCache: forceRefresh }
+      ).catch(() => {})
+    );
+  }
+
+  if (enrichTasks.length > 0) {
+    // On manual Refresh, wait for enrichment so the spinner completes with
+    // updated stack order, CI checks, and approvals immediately.
     if (forceRefresh) {
-      await enrichPromise.catch(() => {});
+      await Promise.all(enrichTasks);
     } else {
-      enrichPromise.catch(() => {});
+      Promise.all(enrichTasks).catch(() => {});
     }
   }
 }
@@ -481,6 +700,58 @@ async function enrichInBackground(
   }
 }
 
+async function enrichGitLabInBackground(
+  origin,
+  viewerLogin,
+  token,
+  activeMrs,
+  expectedGeneration,
+  { bypassCache = false } = {}
+) {
+  const statusCache = await readGitLabStatusCache(origin, viewerLogin);
+  const { prs: enriched, statusCache: nextCache } = await enrichGitLabMrStatuses(
+    activeMrs,
+    statusCache,
+    { origin, token, bypassCache }
+  );
+
+  let updated = false;
+  await withMutationLock(async () => {
+    if (expectedGeneration !== syncGeneration) return;
+
+    const lastSync = await readLastSync();
+    if (lastSync.gitlabViewerLogin !== viewerLogin || lastSync.gitlabOrigin !== origin) return;
+
+    await writeGitLabStatusCache(origin, viewerLogin, nextCache);
+
+    const byKey = new Map(enriched.map((m) => [m.key, m]));
+    const updatedAll = (lastSync.gitlabPrs || []).map((mr) => {
+      const e = byKey.get(mr.key);
+      if (!e) return mr;
+      const curVer = mr.updatedAt || mr.createdAt || null;
+      const enrichedVer = e.updatedAt || e.createdAt || null;
+      if (curVer !== enrichedVer) return mr;
+      if (e.ciStatus !== mr.ciStatus || e.reviewDecision !== mr.reviewDecision) {
+        updated = true;
+        return {
+          ...mr,
+          ciStatus: e.ciStatus,
+          reviewDecision: e.reviewDecision,
+        };
+      }
+      return mr;
+    });
+
+    if (updated) {
+      await writeLastSync({ gitlabPrs: updatedAll });
+    }
+  });
+
+  if (updated && expectedGeneration === syncGeneration) {
+    await broadcastUiState();
+  }
+}
+
 function requestSync({ invalidateInFlight = false, forceRefresh = false } = {}) {
   if (invalidateInFlight) {
     syncGeneration += 1;
@@ -512,24 +783,10 @@ function requestSync({ invalidateInFlight = false, forceRefresh = false } = {}) 
         } catch (err) {
           await withMutationLock(async () => {
             if (gen !== syncGeneration) return;
-            const errorCode = err?.code || 'UNKNOWN_ERROR';
-            const errorMsg = err?.message || String(err);
-
-            if (AUTH_FAILURE_CODES.has(errorCode)) {
-              // Definitive auth failure: clear private PR metadata completely
-              const { token } = await readSettingsAndToken();
-              await replaceLastSync({
-                authMode: token ? 'token' : 'session',
-                error: errorMsg,
-                errorCode,
-              });
-            } else {
-              // Transient network/rate-limit error: preserve last good PR list
-              await writeLastSync({
-                error: errorMsg,
-                errorCode,
-              });
-            }
+            await writeLastSync({
+              error: err?.message || String(err),
+              errorCode: err?.code || 'UNKNOWN_ERROR',
+            });
           });
         }
 
@@ -563,7 +820,7 @@ async function initializeWorker() {
     // Ignore on unsupported Chrome versions
   }
 
-  const { settings } = await readSettingsAndToken();
+  const { settings } = await readSettingsAndTokens();
   await ensureSyncAlarm(settings);
   if (settings.enabled) {
     await requestSync();
@@ -605,13 +862,15 @@ chrome.tabs.onUpdated.addListener(async (_tabId, changeInfo, tab) => {
     broadcastTabHighlight().catch(() => {});
   }
 
-  if (changeInfo.status === 'complete') {
-    const parsed = parsePrUrl(tab.url || '');
-    if (parsed && tab.active) {
-      const [{ settings }, lastSync] = await Promise.all([
-        readSettingsAndToken(),
-        readLastSync(),
-      ]);
+  if (changeInfo.status === 'complete' && tab.active) {
+    const [{ settings }, lastSync] = await Promise.all([
+      readSettingsAndTokens(),
+      readLastSync(),
+    ]);
+    const parsed = parseItemUrl(tab.url || '', {
+      gitlabOrigin: settings.gitlabEnabled ? settings.gitlabUrl : null,
+    });
+    if (parsed) {
       const elapsed = Date.now() - (lastSync.lastSyncedAt || 0);
       if (settings.enabled && elapsed > 30_000) {
         await chrome.alarms.create(DEBOUNCE_ALARM_NAME, { delayInMinutes: 0.5 });
@@ -635,7 +894,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         }
 
         case 'SYNC_NOW': {
-          const { settings } = await readSettingsAndToken();
+          const { settings } = await readSettingsAndTokens();
           if (!settings.enabled) {
             const payload = await buildUiPayload();
             sendResponse({ ok: true, ...payload });
@@ -655,14 +914,30 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
               return;
             }
           }
+          if ('gitlabUrl' in patch) {
+            const glValidation = normalizeGitLabOrigin(patch.gitlabUrl);
+            if (!glValidation.ok) {
+              sendResponse({ ok: false, error: glValidation.error });
+              return;
+            }
+          }
 
           let prevSettings;
           let nextSettings;
           await withMutationLock(async () => {
-            const cur = await readSettingsAndToken();
+            const cur = await readSettingsAndTokens();
             prevSettings = cur.settings;
             nextSettings = sanitizeSettingsPatch(patch, prevSettings);
             await chrome.storage.local.set({ [STORAGE_KEYS.SETTINGS]: nextSettings });
+            if (prevSettings.gitlabEnabled && !nextSettings.gitlabEnabled) {
+              await writeLastSync({
+                gitlabPrs: [],
+                gitlabError: null,
+                gitlabErrorCode: null,
+                gitlabTruncated: false,
+                gitlabDebug: null,
+              });
+            }
           });
 
           if (
@@ -700,6 +975,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
             prevSettings.includeAssigned !== nextSettings.includeAssigned ||
             prevSettings.includeDrafts !== nextSettings.includeDrafts ||
             prevSettings.extraQuery !== nextSettings.extraQuery ||
+            prevSettings.gitlabEnabled !== nextSettings.gitlabEnabled ||
+            prevSettings.gitlabUrl !== nextSettings.gitlabUrl ||
             !prevSettings.enabled;
 
           if (fetchSettingChanged) {
@@ -721,11 +998,19 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           let enabled = true;
           await withMutationLock(async () => {
             syncGeneration += 1;
-            const cur = await readSettingsAndToken();
+            const cur = await readSettingsAndTokens();
             enabled = cur.settings.enabled;
             await chrome.storage.local.set({ [STORAGE_KEYS.TOKEN]: trimmed });
-            // Clear prior account's PR metadata atomically when credentials change
-            await replaceLastSync({ authMode: 'token' });
+            // Clear only GitHub's prior account metadata atomically
+            await writeLastSync({
+              allPrs: [],
+              viewerLogin: null,
+              authMode: 'token',
+              truncated: false,
+              error: null,
+              errorCode: null,
+              debug: null,
+            });
           });
           const payload = enabled
             ? await requestSync({ invalidateInFlight: true })
@@ -738,11 +1023,18 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           let enabled = true;
           await withMutationLock(async () => {
             syncGeneration += 1;
-            const cur = await readSettingsAndToken();
+            const cur = await readSettingsAndTokens();
             enabled = cur.settings.enabled;
             await chrome.storage.local.remove(STORAGE_KEYS.TOKEN);
-            // Clear PAT-sourced private PR metadata immediately on token removal
-            await replaceLastSync({ authMode: 'session' });
+            await writeLastSync({
+              allPrs: [],
+              viewerLogin: null,
+              authMode: 'session',
+              truncated: false,
+              error: null,
+              errorCode: null,
+              debug: null,
+            });
           });
           const payload = enabled
             ? await requestSync({ invalidateInFlight: true })
@@ -757,15 +1049,85 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           break;
         }
 
+        case 'SET_GITLAB_TOKEN': {
+          const trimmed = typeof msg.token === 'string' ? msg.token.trim() : '';
+          if (!trimmed) {
+            sendResponse({ ok: false, error: 'Token is empty.' });
+            return;
+          }
+          let shouldSync = true;
+          await withMutationLock(async () => {
+            syncGeneration += 1;
+            const cur = await readSettingsAndTokens();
+            shouldSync = cur.settings.enabled && cur.settings.gitlabEnabled;
+            await chrome.storage.local.set({ [STORAGE_KEYS.GITLAB_TOKEN]: trimmed });
+            await writeLastSync({
+              gitlabPrs: [],
+              gitlabViewerLogin: null,
+              gitlabAuthMode: 'token',
+              gitlabTruncated: false,
+              gitlabError: null,
+              gitlabErrorCode: null,
+              gitlabDebug: null,
+            });
+          });
+          const payload = shouldSync
+            ? await requestSync({ invalidateInFlight: true })
+            : await broadcastUiState();
+          sendResponse({ ok: true, ...payload });
+          break;
+        }
+
+        case 'CLEAR_GITLAB_TOKEN': {
+          let shouldSync = true;
+          await withMutationLock(async () => {
+            syncGeneration += 1;
+            const cur = await readSettingsAndTokens();
+            shouldSync = cur.settings.enabled && cur.settings.gitlabEnabled;
+            await chrome.storage.local.remove(STORAGE_KEYS.GITLAB_TOKEN);
+            await writeLastSync({
+              gitlabPrs: [],
+              gitlabViewerLogin: null,
+              gitlabAuthMode: 'session',
+              gitlabTruncated: false,
+              gitlabError: null,
+              gitlabErrorCode: null,
+              gitlabDebug: null,
+            });
+          });
+          const payload = shouldSync
+            ? await requestSync({ invalidateInFlight: true })
+            : await broadcastUiState();
+          sendResponse({ ok: true, ...payload });
+          break;
+        }
+
+        case 'TEST_GITLAB_TOKEN': {
+          const { settings } = await readSettingsAndTokens();
+          const targetUrl = typeof msg.gitlabUrl === 'string' && msg.gitlabUrl.trim()
+            ? msg.gitlabUrl
+            : settings.gitlabUrl;
+          const res = await testGitLabToken(targetUrl, msg.token);
+          sendResponse(res);
+          break;
+        }
+
         case 'OPEN_OR_FOCUS_PR': {
           const prKey = typeof msg.key === 'string' ? msg.key : '';
-          const lastSync = await readLastSync();
-          const pr = lastSync.allPrs.find((p) => p.key === prKey);
+          const [{ settings }, lastSync] = await Promise.all([
+            readSettingsAndTokens(),
+            readLastSync(),
+          ]);
+          const allItems = [...(lastSync.allPrs || []), ...(lastSync.gitlabPrs || [])];
+          const pr = allItems.find((p) => p.key === prKey);
           if (!pr) {
             sendResponse({ ok: false, error: 'Pull request not found in current state.' });
             return;
           }
-          const res = await focusOrOpenPr(pr, { background: Boolean(msg.background) });
+          const res = await focusOrOpenPr(pr, {
+            background: Boolean(msg.background),
+            gitlabOrigin: settings.gitlabEnabled ? settings.gitlabUrl : null,
+          });
           await broadcastTabHighlight();
           sendResponse({ ok: true, ...res });
           break;
@@ -778,18 +1140,26 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
             return;
           }
           await withMutationLock(async () => {
-            const lastSync = await readLastSync();
-            const dismissals = await readDismissals(lastSync.viewerLogin);
+            const [{ settings }, lastSync] = await Promise.all([
+              readSettingsAndTokens(),
+              readLastSync(),
+            ]);
+            const isGl = isGitLabItemKey(prKey);
+            const bucket = isGl
+              ? gitlabBucketKey(settings.gitlabUrl, lastSync.gitlabViewerLogin)
+              : viewerBucketKey(lastSync.viewerLogin);
+            const dismissals = await readDismissals(bucket, { allowLegacy: !isGl });
             if (dismissals[prKey]) {
               delete dismissals[prKey];
             } else {
-              const targetPr = lastSync.allPrs.find((p) => p.key === prKey);
+              const pool = isGl ? lastSync.gitlabPrs || [] : lastSync.allPrs || [];
+              const targetPr = pool.find((p) => p.key === prKey);
               dismissals[prKey] = {
                 mutedAt: Date.now(),
                 updatedAtAtMute: targetPr?.updatedAt || null,
               };
             }
-            await writeDismissals(lastSync.viewerLogin, dismissals);
+            await writeDismissals(bucket, dismissals);
           });
           const payload = await broadcastUiState();
           sendResponse({ ok: true, ...payload });
@@ -798,8 +1168,17 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 
         case 'CLEAR_MUTED': {
           await withMutationLock(async () => {
-            const lastSync = await readLastSync();
-            await writeDismissals(lastSync.viewerLogin, {});
+            const [{ settings }, lastSync] = await Promise.all([
+              readSettingsAndTokens(),
+              readLastSync(),
+            ]);
+            await writeDismissals(viewerBucketKey(lastSync.viewerLogin), {});
+            if (settings.gitlabEnabled) {
+              await writeDismissals(
+                gitlabBucketKey(settings.gitlabUrl, lastSync.gitlabViewerLogin),
+                {}
+              );
+            }
           });
           const payload = await broadcastUiState();
           sendResponse({ ok: true, ...payload });

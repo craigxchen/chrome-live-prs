@@ -1,7 +1,9 @@
 import {
   buildGitHubSearchQueries,
   DEFAULT_SETTINGS,
+  getItemProvider,
   groupPrsIntoStacks,
+  normalizeGitLabOrigin,
   parseStackPosition,
   validateExtraQuery,
 } from './pr-utils.js';
@@ -15,9 +17,13 @@ const CHECKBOX_BINDINGS = [
   ['optGroupStacks', 'groupStackedPrs'],
   ['optResurfaceDismissed', 'resurfaceDismissedOnUpdate'],
   ['optShowBadge', 'showBadge'],
+  ['optGitLabEnabled', 'gitlabEnabled'],
 ];
 
 const COLLAPSED_STORAGE_KEY = 'collapsedStackIds';
+
+const GITHUB_ICON_SVG = `<svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0c4.42 0 8 3.58 8 8a8.013 8.013 0 0 1-5.45 7.59c-.4.08-.55-.17-.55-.38 0-.27.01-1.13.01-2.2 0-.75-.25-1.23-.54-1.48 1.78-.2 3.65-.88 3.65-3.95 0-.88-.31-1.59-.82-2.15.08-.2.36-1.02-.08-2.12 0 0-.67-.22-2.2.82-.64-.18-1.32-.27-2-.27-.68 0-1.36.09-2 .27-1.53-1.03-2.2-.82-2.2-.82-.44 1.1-.16 1.92-.08 2.12-.51.56-.82 1.28-.82 2.15 0 3.06 1.86 3.75 3.64 3.95-.23.2-.44.55-.51 1.07-.46.21-1.61.55-2.33-.66-.15-.24-.6-.83-1.23-.82-.67.01-.27.38.01.53.34.19.73.9.82 1.13.16.45.68 1.31 2.69.94 0 .67.01 1.3.01 1.49 0 .21-.15.45-.55.38A7.995 7.995 0 0 1 0 8c0-4.42 3.58-8 8-8Z"/></svg>`;
+const GITLAB_ICON_SVG = `<svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="m15.734 6.1-.022-.058L13.534.358a.57.57 0 0 0-.563-.356.58.58 0 0 0-.528.397l-1.47 4.504H5.027L3.557.4A.58.58 0 0 0 3.029.002a.57.57 0 0 0-.563.356L.288 6.042l-.022.058a4.054 4.054 0 0 0 1.345 4.688l.008.006.02.014 3.326 2.49 1.647 1.246 1.002.757a.67.67 0 0 0 .812 0l1.002-.757 1.647-1.246 3.346-2.504.008-.006a4.054 4.054 0 0 0 1.305-4.688Z"/></svg>`;
 
 const PR_ICON_SVG = `<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M1.5 3.25a2.25 2.25 0 1 1 3 2.122v5.256a2.251 2.251 0 1 1-1.5 0V5.372A2.25 2.25 0 0 1 1.5 3.25Zm5.677-.177L9.573.677A.25.25 0 0 1 10 .854V2.5h1A2.5 2.5 0 0 1 13.5 5v5.628a2.251 2.251 0 1 1-1.5 0V5a1 1 0 0 0-1-1h-1v1.646a.25.25 0 0 1-.427.177L7.177 3.427a.25.25 0 0 1 0-.354ZM3.75 2.5a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Zm0 9.5a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Zm8.25.75a.75.75 0 1 0 1.5 0 .75.75 0 0 0-1.5 0Z"/></svg>`;
 const DRAFT_ICON_SVG = `<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M3.25 1A2.25 2.25 0 0 1 4 5.372v5.256a2.251 2.251 0 1 1-1.5 0V5.372A2.251 2.251 0 0 1 3.25 1Zm9.5 14a2.25 2.25 0 1 1 0-4.5 2.25 2.25 0 0 1 0 4.5ZM2.5 3.25a.75.75 0 1 0 1.5 0 .75.75 0 0 0-1.5 0ZM3.25 12a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Zm9.5 0a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5ZM14 7.5a1.25 1.25 0 1 1-2.5 0 1.25 1.25 0 0 1 2.5 0Zm0-4.25a1.25 1.25 0 1 1-2.5 0 1.25 1.25 0 0 1 2.5 0Z"/></svg>`;
@@ -30,6 +36,7 @@ const REVIEW_REQ_SVG = `<svg width="12" height="12" viewBox="0 0 16 16" fill="cu
 
 let currentSettings = { ...DEFAULT_SETTINGS };
 let currentHasToken = false;
+let currentHasGitLabToken = false;
 let currentState = {};
 let currentFilter = 'all';
 let showingSettings = false;
@@ -77,7 +84,8 @@ function shortRepoName(repoFullName) {
 }
 
 function buildStatusTooltip(pr) {
-  const parts = [`${pr.repoFullName} #${pr.number}`];
+  const numPrefix = getItemProvider(pr) === 'gitlab' ? '!' : '#';
+  const parts = [`${pr.repoFullName} ${numPrefix}${pr.number}`];
   if (pr.author) parts.push(`by @${pr.author}`);
   if (pr.isDraft) parts.push('Draft');
   if (pr.reviewDecision === 'APPROVED') parts.push('Approved');
@@ -143,9 +151,10 @@ function createPrRow(pr, { isMuted = false, stackPos = null, openSet, activePrKe
   const metaText = document.createElement('span');
   metaText.className = 'pr-meta-text';
 
+  const numPrefix = getItemProvider(pr) === 'gitlab' ? '!' : '#';
   const parts = [];
   if (stackPos) parts.push(stackPos);
-  parts.push(`${shortRepoName(pr.repoFullName)} #${pr.number}`);
+  parts.push(`${shortRepoName(pr.repoFullName)} ${numPrefix}${pr.number}`);
   if (pr.author) parts.push(`@${pr.author}`);
   const displayTime = pr.updatedAt || pr.createdAt;
   if (displayTime) parts.push(formatRelativeTime(displayTime));
@@ -349,7 +358,10 @@ function renderHeader() {
     syncBtn.classList.remove('spinning');
     if (!currentSettings.enabled) {
       dot.classList.add('paused');
-    } else if (currentState.error) {
+    } else if (
+      currentState.error &&
+      (!currentSettings.gitlabEnabled || currentState.gitlabError)
+    ) {
       dot.classList.add('error');
     }
   }
@@ -365,10 +377,127 @@ function renderHeader() {
   }
 }
 
+function buildProviderNotice(provider, { error, errorCode, truncated }) {
+  if (!error && !truncated) return null;
+
+  const box = document.createElement('div');
+  const isSoft = provider === 'gitlab' && errorCode === 'NOT_LOGGED_IN';
+  box.className = `provider-notice${error && !isSoft ? ' is-error' : ''}`;
+
+  const text = document.createElement('div');
+  text.className = 'provider-notice-text';
+  if (error) {
+    text.textContent = error;
+  } else if (truncated) {
+    text.textContent =
+      provider === 'gitlab'
+        ? 'GitLab returned more MRs than the page limit.'
+        : 'GitHub returned more PRs than the page limit. Narrow your filter or add a PAT to load more.';
+  }
+  box.appendChild(text);
+
+  const actions = document.createElement('div');
+  actions.className = 'provider-notice-actions';
+
+  if (provider === 'github') {
+    if (errorCode === 'NOT_LOGGED_IN') {
+      const loginBtn = document.createElement('button');
+      loginBtn.type = 'button';
+      loginBtn.className = 'btn-primary';
+      loginBtn.textContent = 'Sign in on GitHub ↗';
+      loginBtn.addEventListener('click', () => {
+        chrome.tabs.create({ url: 'https://github.com/login' });
+      });
+      const patBtn = document.createElement('button');
+      patBtn.type = 'button';
+      patBtn.className = 'btn-secondary';
+      patBtn.textContent = 'Add Token';
+      patBtn.addEventListener('click', () => {
+        setView(true);
+        el('optToken').focus();
+      });
+      actions.append(loginBtn, patBtn);
+    } else if (errorCode === 'INVALID_TOKEN' || errorCode === 'INVALID_QUERY') {
+      const fixBtn = document.createElement('button');
+      fixBtn.type = 'button';
+      fixBtn.className = 'btn-secondary';
+      fixBtn.textContent = errorCode === 'INVALID_QUERY' ? 'Edit Filter' : 'Update Token';
+      fixBtn.addEventListener('click', () => {
+        setView(true);
+        el(errorCode === 'INVALID_QUERY' ? 'optExtraQuery' : 'optToken').focus();
+      });
+      actions.appendChild(fixBtn);
+    }
+  } else if (provider === 'gitlab') {
+    const glOrigin = currentSettings.gitlabUrl || 'https://gitlab.com';
+    if (errorCode === 'NOT_LOGGED_IN') {
+      const loginBtn = document.createElement('button');
+      loginBtn.type = 'button';
+      loginBtn.className = 'btn-secondary';
+      loginBtn.textContent = 'Sign in on GitLab ↗';
+      loginBtn.addEventListener('click', () => {
+        chrome.tabs.create({ url: `${glOrigin}/users/sign_in` });
+      });
+      const patBtn = document.createElement('button');
+      patBtn.type = 'button';
+      patBtn.className = 'btn-secondary';
+      patBtn.textContent = 'Add Token';
+      patBtn.addEventListener('click', () => {
+        setView(true);
+        el('optGitLabToken').focus();
+      });
+      const hideBtn = document.createElement('button');
+      hideBtn.type = 'button';
+      hideBtn.className = 'text-btn subtle';
+      hideBtn.textContent = 'Disable';
+      hideBtn.addEventListener('click', async () => {
+        const res = await send({ type: 'UPDATE_SETTINGS', patch: { gitlabEnabled: false } });
+        if (res?.ok) applyPayload(res);
+      });
+      actions.append(loginBtn, patBtn, hideBtn);
+    } else if (errorCode === 'MISSING_PERMISSION') {
+      const grantBtn = document.createElement('button');
+      grantBtn.type = 'button';
+      grantBtn.className = 'btn-primary';
+      grantBtn.textContent = 'Grant Access';
+      grantBtn.addEventListener('click', async () => {
+        const granted = await ensureGitLabHostPermission(glOrigin);
+        if (granted) {
+          const res = await send({ type: 'SYNC_NOW', forceRefresh: true });
+          applyPayload(res);
+        }
+      });
+      actions.appendChild(grantBtn);
+    } else if (errorCode === 'INVALID_TOKEN' || errorCode === 'INVALID_URL') {
+      const fixBtn = document.createElement('button');
+      fixBtn.type = 'button';
+      fixBtn.className = 'btn-secondary';
+      fixBtn.textContent = errorCode === 'INVALID_URL' ? 'Edit URL' : 'Update Token';
+      fixBtn.addEventListener('click', () => {
+        setView(true);
+        el(errorCode === 'INVALID_URL' ? 'optGitLabUrl' : 'optGitLabToken').focus();
+      });
+      actions.appendChild(fixBtn);
+    }
+  }
+
+  if (actions.children.length > 0) {
+    box.appendChild(actions);
+  }
+  return box;
+}
+
 function renderAlert() {
   const banner = el('alertBanner');
   const text = el('alertText');
   const actions = el('alertActions');
+
+  // When GitLab is enabled, each provider displays its own scoped notice inside
+  // its section so GitHub and GitLab errors never get mixed together.
+  if (currentSettings.gitlabEnabled) {
+    banner.classList.add('hidden');
+    return;
+  }
 
   if (!currentState.error && !currentState.truncated) {
     banner.classList.add('hidden');
@@ -414,6 +543,87 @@ function renderAlert() {
     });
     actions.appendChild(fixBtn);
   }
+}
+
+function renderItemsInto(container, items, { openSet, activePrKey }) {
+  if (currentSettings.groupStackedPrs) {
+    const grouped = groupPrsIntoStacks(items);
+    for (const node of grouped) {
+      if (node.kind === 'stack') {
+        container.appendChild(createStackFolder(node, { openSet, activePrKey }));
+      } else {
+        const singleStackPos = resolveDisplayStackPos(node.pr);
+        container.appendChild(
+          createPrRow(node.pr, { stackPos: singleStackPos, openSet, activePrKey })
+        );
+      }
+    }
+  } else {
+    for (const pr of items) {
+      container.appendChild(createPrRow(pr, { openSet, activePrKey }));
+    }
+  }
+}
+
+function createProviderSection({
+  provider,
+  title,
+  iconSvg,
+  items,
+  error,
+  errorCode,
+  truncated,
+  openSet,
+  activePrKey,
+}) {
+  const collapseId = `provider:${provider}`;
+  const isCollapsed = collapsedStacks.has(collapseId);
+  const section = document.createElement('section');
+  section.className = `provider-section${isCollapsed ? ' collapsed' : ''}`;
+  section.dataset.provider = provider;
+
+  const header = document.createElement('button');
+  header.type = 'button';
+  header.className = 'provider-header';
+  header.dataset.focusId = collapseId;
+  header.setAttribute('aria-expanded', String(!isCollapsed));
+  header.addEventListener('click', () => toggleStackCollapsed(collapseId));
+
+  const left = document.createElement('div');
+  left.className = 'provider-header-left';
+
+  const chev = document.createElement('span');
+  chev.className = 'provider-chevron';
+  chev.innerHTML = `<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>`;
+
+  const icon = document.createElement('span');
+  icon.className = `provider-icon ${provider}`;
+  icon.innerHTML = iconSvg;
+
+  const titleEl = document.createElement('span');
+  titleEl.className = 'provider-title';
+  titleEl.textContent = title;
+
+  left.append(chev, icon, titleEl);
+
+  const count = document.createElement('span');
+  count.className = 'provider-count';
+  count.textContent = String(items.length);
+
+  header.append(left, count);
+  section.appendChild(header);
+
+  const body = document.createElement('div');
+  body.className = 'provider-body';
+
+  const notice = buildProviderNotice(provider, { error, errorCode, truncated });
+  if (notice) {
+    body.appendChild(notice);
+  }
+  renderItemsInto(body, items, { openSet, activePrKey });
+
+  section.appendChild(body);
+  return section;
 }
 
 function updateTabHighlightsInPlace() {
@@ -462,25 +672,53 @@ function renderList() {
   const emptyEl = el('emptyState');
   listEl.innerHTML = '';
 
-  if (filtered.length === 0) {
-    emptyEl.classList.remove('hidden');
-  } else {
-    emptyEl.classList.add('hidden');
-    if (currentSettings.groupStackedPrs) {
-      const grouped = groupPrsIntoStacks(filtered);
-      for (const node of grouped) {
-        if (node.kind === 'stack') {
-          listEl.appendChild(createStackFolder(node, { openSet, activePrKey }));
-        } else {
-          const singleStackPos = resolveDisplayStackPos(node.pr);
-          listEl.appendChild(
-            createPrRow(node.pr, { stackPos: singleStackPos, openSet, activePrKey })
-          );
-        }
-      }
+  if (!currentSettings.gitlabEnabled) {
+    if (filtered.length === 0) {
+      emptyEl.classList.remove('hidden');
     } else {
-      for (const pr of filtered) {
-        listEl.appendChild(createPrRow(pr, { openSet, activePrKey }));
+      emptyEl.classList.add('hidden');
+      renderItemsInto(listEl, filtered, { openSet, activePrKey });
+    }
+  } else {
+    const githubItems = filtered.filter((pr) => getItemProvider(pr) === 'github');
+    const gitlabItems = filtered.filter((pr) => getItemProvider(pr) === 'gitlab');
+    const hasGhIssue = Boolean(currentState.error || currentState.truncated);
+    const hasGlIssue = Boolean(currentState.gitlabError || currentState.gitlabTruncated);
+
+    if (githubItems.length === 0 && gitlabItems.length === 0 && !hasGhIssue && !hasGlIssue) {
+      emptyEl.classList.remove('hidden');
+    } else {
+      emptyEl.classList.add('hidden');
+      // Priority order: GitHub always on top, GitLab below.
+      if (githubItems.length > 0 || hasGhIssue || currentFilter === 'all') {
+        listEl.appendChild(
+          createProviderSection({
+            provider: 'github',
+            title: 'GitHub',
+            iconSvg: GITHUB_ICON_SVG,
+            items: githubItems,
+            error: currentState.error,
+            errorCode: currentState.errorCode,
+            truncated: currentState.truncated,
+            openSet,
+            activePrKey,
+          })
+        );
+      }
+      if (gitlabItems.length > 0 || hasGlIssue || currentFilter === 'all') {
+        listEl.appendChild(
+          createProviderSection({
+            provider: 'gitlab',
+            title: 'GitLab',
+            iconSvg: GITLAB_ICON_SVG,
+            items: gitlabItems,
+            error: currentState.gitlabError,
+            errorCode: currentState.gitlabErrorCode,
+            truncated: currentState.gitlabTruncated,
+            openSet,
+            activePrKey,
+          })
+        );
       }
     }
   }
@@ -519,11 +757,41 @@ function readSettingsFromForm() {
     extraQuery: el('optExtraQuery').value.trim(),
     syncIntervalMinutes: Number(el('optSyncInterval').value) || 2,
     sortOrder: el('optSortOrder').value || 'priority',
+    gitlabUrl: el('optGitLabUrl').value.trim() || 'https://gitlab.com',
   };
   for (const [domId, settingKey] of CHECKBOX_BINDINGS) {
     patch[settingKey] = el(domId).checked;
   }
   return patch;
+}
+
+async function ensureGitLabHostPermission(origin) {
+  if (!origin || origin === 'https://gitlab.com') return true;
+  if (!chrome.permissions?.contains || !chrome.permissions?.request) return true;
+  const pattern = `${origin}/*`;
+  try {
+    const already = await chrome.permissions.contains({ origins: [pattern] });
+    if (already) return true;
+    return await chrome.permissions.request({ origins: [pattern] });
+  } catch {
+    return false;
+  }
+}
+
+function updateGitLabUrlPreview() {
+  const enabled = el('optGitLabEnabled').checked;
+  el('gitlabSettingsBody').classList.toggle('hidden', !enabled);
+  const raw = el('optGitLabUrl').value.trim();
+  const norm = normalizeGitLabOrigin(raw);
+  const errEl = el('gitlabUrlError');
+  const linkEl = el('createGitLabTokenLink');
+  if (!norm.ok) {
+    errEl.textContent = norm.error;
+    errEl.classList.remove('hidden');
+  } else {
+    errEl.classList.add('hidden');
+    linkEl.href = `${norm.origin}/-/user_settings/personal_access_tokens`;
+  }
 }
 
 function updateQueryPreview() {
@@ -580,16 +848,45 @@ function renderConnectionControls() {
     clearTokenBtn.classList.add('hidden');
   }
 
+  const glSavedBanner = el('gitlabTokenSavedState');
+  const clearGlTokenBtn = el('clearGitLabTokenBtn');
+  if (currentHasGitLabToken) {
+    glSavedBanner.textContent = currentState.gitlabViewerLogin
+      ? `✓ Connected as @${currentState.gitlabViewerLogin} (GitLab PAT)`
+      : '✓ GitLab PAT saved';
+    glSavedBanner.classList.remove('hidden');
+    clearGlTokenBtn.classList.remove('hidden');
+  } else {
+    glSavedBanner.classList.add('hidden');
+    clearGlTokenBtn.classList.add('hidden');
+  }
+
   const debugEl = el('syncDebugLine');
+  const debugParts = [];
   const dbg = currentState.syncDebug;
   if (dbg && Object.keys(dbg).length > 0) {
     const modeLabel = currentHasToken ? 'PAT' : 'Session';
     const userLabel = currentState.viewerLogin ? `@${currentState.viewerLogin} · ` : '';
-    debugEl.textContent =
-      `${userLabel}${modeLabel} · ` +
-      Object.entries(dbg)
-        .map(([k, v]) => `${k}: ${v}`)
-        .join(' · ');
+    debugParts.push(
+      `GitHub (${userLabel}${modeLabel}): ` +
+        Object.entries(dbg)
+          .map(([k, v]) => `${k}: ${v}`)
+          .join(' · ')
+    );
+  }
+  const glDbg = currentState.gitlabDebug;
+  if (currentSettings.gitlabEnabled && glDbg && Object.keys(glDbg).length > 0) {
+    const glMode = currentHasGitLabToken ? 'PAT' : 'Session';
+    const glUser = currentState.gitlabViewerLogin ? `@${currentState.gitlabViewerLogin} · ` : '';
+    debugParts.push(
+      `GitLab (${glUser}${glMode}): ` +
+        Object.entries(glDbg)
+          .map(([k, v]) => `${k}: ${v}`)
+          .join(' · ')
+    );
+  }
+  if (debugParts.length > 0) {
+    debugEl.textContent = debugParts.join(' | ');
     debugEl.classList.remove('hidden');
   } else {
     debugEl.classList.add('hidden');
@@ -603,14 +900,19 @@ function populateSettingsForm() {
   el('optExtraQuery').value = currentSettings.extraQuery || '';
   el('optSyncInterval').value = String(currentSettings.syncIntervalMinutes || 2);
   el('optSortOrder').value = currentSettings.sortOrder || 'priority';
+  el('optGitLabUrl').value = currentSettings.gitlabUrl || 'https://gitlab.com';
 
   el('optToken').value = '';
   el('tokenStatus').textContent = '';
   el('tokenStatus').className = 'token-status';
+  el('optGitLabToken').value = '';
+  el('gitlabTokenStatus').textContent = '';
+  el('gitlabTokenStatus').className = 'token-status';
   el('settingsError').classList.add('hidden');
 
   renderConnectionControls();
   updateQueryPreview();
+  updateGitLabUrlPreview();
 }
 
 function setView(showSettings) {
@@ -635,6 +937,7 @@ function applyPayload(res) {
   if (!res) return;
   if (res.settings) currentSettings = { ...DEFAULT_SETTINGS, ...res.settings };
   if (typeof res.hasToken === 'boolean') currentHasToken = res.hasToken;
+  if (typeof res.hasGitLabToken === 'boolean') currentHasGitLabToken = res.hasGitLabToken;
   if (res.state) currentState = res.state;
   if (!showingSettings) render();
   else renderHeader();
@@ -730,6 +1033,11 @@ for (const id of ['optExtraQuery', 'optAuthored', 'optReviewRequested', 'optAssi
   el(id).addEventListener('change', updateQueryPreview);
 }
 
+for (const id of ['optGitLabEnabled', 'optGitLabUrl']) {
+  el(id).addEventListener('input', updateGitLabUrlPreview);
+  el(id).addEventListener('change', updateGitLabUrlPreview);
+}
+
 el('testTokenBtn').addEventListener('click', async () => {
   const token = el('optToken').value.trim();
   const statusEl = el('tokenStatus');
@@ -819,6 +1127,118 @@ el('clearTokenBtn').addEventListener('click', async () => {
   }
 });
 
+el('testGitLabTokenBtn').addEventListener('click', async () => {
+  const token = el('optGitLabToken').value.trim();
+  const statusEl = el('gitlabTokenStatus');
+  const norm = normalizeGitLabOrigin(el('optGitLabUrl').value);
+  if (!norm.ok) {
+    statusEl.textContent = `✕ ${norm.error}`;
+    statusEl.className = 'token-status err';
+    return;
+  }
+  const granted = await ensureGitLabHostPermission(norm.origin);
+  if (!granted) {
+    statusEl.textContent = `✕ Chrome permission denied for ${new URL(norm.origin).host}.`;
+    statusEl.className = 'token-status err';
+    return;
+  }
+  statusEl.textContent = 'Testing GitLab token…';
+  statusEl.className = 'token-status';
+  try {
+    const res = await send({ type: 'TEST_GITLAB_TOKEN', token, gitlabUrl: norm.origin });
+    if (res?.ok) {
+      statusEl.textContent = `✓ Connected as @${res.login}`;
+      statusEl.className = 'token-status ok';
+    } else {
+      statusEl.textContent = `✕ ${res?.error || 'Token test failed'}`;
+      statusEl.className = 'token-status err';
+    }
+  } catch (err) {
+    statusEl.textContent = `✕ ${err?.message || 'Token test failed'}`;
+    statusEl.className = 'token-status err';
+  }
+});
+
+el('saveGitLabTokenBtn').addEventListener('click', async () => {
+  const token = el('optGitLabToken').value.trim();
+  const statusEl = el('gitlabTokenStatus');
+  if (!token) {
+    statusEl.textContent = 'Paste a token first.';
+    statusEl.className = 'token-status err';
+    return;
+  }
+  const norm = normalizeGitLabOrigin(el('optGitLabUrl').value);
+  if (!norm.ok) {
+    statusEl.textContent = `✕ ${norm.error}`;
+    statusEl.className = 'token-status err';
+    return;
+  }
+  const granted = await ensureGitLabHostPermission(norm.origin);
+  if (!granted) {
+    statusEl.textContent = `✕ Chrome permission denied for ${new URL(norm.origin).host}.`;
+    statusEl.className = 'token-status err';
+    return;
+  }
+  statusEl.textContent = 'Saving & syncing…';
+  statusEl.className = 'token-status';
+  try {
+    if (norm.origin !== currentSettings.gitlabUrl || !currentSettings.gitlabEnabled) {
+      await send({
+        type: 'UPDATE_SETTINGS',
+        patch: { gitlabUrl: norm.origin, gitlabEnabled: true },
+      });
+    }
+    const res = await send({ type: 'SET_GITLAB_TOKEN', token });
+    if (!res?.ok) {
+      statusEl.textContent = `✕ ${res?.error || 'Could not save token.'}`;
+      statusEl.className = 'token-status err';
+      return;
+    }
+    applyPayload(res);
+    el('optGitLabToken').value = '';
+    el('optGitLabEnabled').checked = true;
+    renderConnectionControls();
+    updateGitLabUrlPreview();
+
+    if (res.state?.gitlabError) {
+      statusEl.textContent = `Token saved, but sync failed: ${res.state.gitlabError}`;
+      statusEl.className = 'token-status err';
+    } else {
+      statusEl.textContent = '✓ GitLab token saved and synced.';
+      statusEl.className = 'token-status ok';
+    }
+  } catch (err) {
+    statusEl.textContent = `✕ ${err?.message || 'Could not save token.'}`;
+    statusEl.className = 'token-status err';
+  }
+});
+
+el('clearGitLabTokenBtn').addEventListener('click', async () => {
+  const statusEl = el('gitlabTokenStatus');
+  statusEl.textContent = 'Switching to Chrome session…';
+  statusEl.className = 'token-status';
+  try {
+    const res = await send({ type: 'CLEAR_GITLAB_TOKEN' });
+    if (!res?.ok) {
+      statusEl.textContent = `✕ ${res?.error || 'Could not remove token.'}`;
+      statusEl.className = 'token-status err';
+      return;
+    }
+    applyPayload(res);
+    renderConnectionControls();
+    if (res.state?.gitlabError) {
+      statusEl.textContent = `Token removed, but session sync failed: ${res.state.gitlabError}`;
+      statusEl.className = 'token-status err';
+    } else {
+      statusEl.textContent = '✓ Token removed — using Chrome GitLab session.';
+      statusEl.className = 'token-status ok';
+    }
+  } catch (err) {
+    statusEl.textContent = `✕ ${err?.message || 'Could not clear token.'}`;
+    statusEl.className = 'token-status err';
+  }
+});
+
 el('settingsView').addEventListener('submit', async (e) => {
   e.preventDefault();
   const patch = readSettingsFromForm();
@@ -829,6 +1249,22 @@ el('settingsView').addEventListener('submit', async (e) => {
     settingsErr.textContent = validation.error;
     settingsErr.classList.remove('hidden');
     return;
+  }
+
+  if (patch.gitlabEnabled) {
+    const glNorm = normalizeGitLabOrigin(patch.gitlabUrl);
+    if (!glNorm.ok) {
+      settingsErr.textContent = glNorm.error;
+      settingsErr.classList.remove('hidden');
+      return;
+    }
+    patch.gitlabUrl = glNorm.origin;
+    const granted = await ensureGitLabHostPermission(glNorm.origin);
+    if (!granted) {
+      settingsErr.textContent = `Grant Chrome host permission for ${new URL(glNorm.origin).host} to sync GitLab.`;
+      settingsErr.classList.remove('hidden');
+      return;
+    }
   }
 
   if (!patch.includeAuthored && !patch.includeReviewRequested && !patch.includeAssigned) {

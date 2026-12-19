@@ -152,6 +152,37 @@
           </div>
         </div>
 
+        <div class="settings-section">
+          <h2>GitLab Connection</h2>
+          <label class="setting-row">
+            <span>Include GitLab merge requests</span>
+            <input type="checkbox" id="optGitLabEnabled" />
+          </label>
+          <div id="gitlabSettingsBody">
+            <p class="hint">
+              Uses your signed-in Chrome GitLab session by default (works with
+              <code>gitlab.com</code> or self-hosted GitLab). Optionally add a token with
+              <code>read_api</code> scope.
+            </p>
+            <div class="setting-field">
+              <label for="optGitLabUrl">GitLab host URL</label>
+              <input type="text" id="optGitLabUrl" placeholder="https://gitlab.com" />
+              <div id="gitlabUrlError" class="field-error hidden"></div>
+            </div>
+            <div id="gitlabTokenSavedState" class="token-saved-state hidden"></div>
+            <div class="token-row" style="margin-top: 7px;">
+              <input type="password" id="optGitLabToken" placeholder="Optional GitLab token (glpat-…)" autocomplete="off" />
+              <button type="button" id="testGitLabTokenBtn" class="btn-secondary">Test</button>
+              <button type="button" id="saveGitLabTokenBtn" class="btn-secondary">Use</button>
+            </div>
+            <div id="gitlabTokenStatus" class="token-status"></div>
+            <div class="token-links">
+              <a id="createGitLabTokenLink" href="https://gitlab.com/-/user_settings/personal_access_tokens" target="_blank" rel="noreferrer">Create token ↗</a>
+              <button type="button" id="clearGitLabTokenBtn" class="text-btn subtle hidden">Remove token</button>
+            </div>
+          </div>
+        </div>
+
         <div id="syncDebugLine" class="debug-line hidden"></div>
       </div>
 
