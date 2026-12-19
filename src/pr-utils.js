@@ -392,13 +392,8 @@ export function parseChecksRouteJson(json) {
   return null;
 }
 
-/**
- * Parse review status from GitHub's `/pull/<n>/partials/sidebar` JSON payload.
- */
-export function parseSidebarPartialJson(json) {
-  const html = json?.payload?.['pullRequestsConversationsRoute.Sidebar']?.value;
+function parseReviewDecisionFromHtml(html) {
   if (!html || typeof html !== 'string') return null;
-
   const start = html.indexOf('Reviewers');
   if (start === -1) return null;
   const end = html.indexOf('Assignees', start);
@@ -417,6 +412,51 @@ export function parseSidebarPartialJson(json) {
     return 'COMMENTED';
   }
   return null;
+}
+
+/**
+ * Parse review status from GitHub's `/pull/<n>/partials/sidebar` JSON payload.
+ */
+export function parseSidebarPartialJson(json) {
+  const html = json?.payload?.['pullRequestsConversationsRoute.Sidebar']?.value;
+  return parseReviewDecisionFromHtml(html);
+}
+
+/**
+ * Parse exact git branch refs (baseBranch / headBranch / headRepoFullName) and
+ * review status from a GitHub PR HTML page (`https://github.com/o/r/pull/n`).
+ */
+export function parsePullPageHtml(html) {
+  if (!html || typeof html !== 'string') {
+    return { baseRefName: null, headRefName: null, headRepoFullName: null, reviewDecision: null };
+  }
+
+  let baseRefName = null;
+  let headRefName = null;
+  let headRepoFullName = null;
+
+  const scriptRe =
+    /<script[^>]*data-target="react-app\.embeddedData"[^>]*>([\s\S]*?)<\/script>/gi;
+  let m;
+  while ((m = scriptRe.exec(html)) !== null) {
+    try {
+      const json = JSON.parse(m[1]);
+      const pr = json?.payload?.pullRequestsLayoutRoute?.pullRequest;
+      if (pr && typeof pr === 'object') {
+        baseRefName = typeof pr.baseBranch === 'string' ? pr.baseBranch : null;
+        headRefName = typeof pr.headBranch === 'string' ? pr.headBranch : null;
+        if (pr.headRepositoryOwnerLogin && pr.headRepositoryName) {
+          headRepoFullName = `${pr.headRepositoryOwnerLogin}/${pr.headRepositoryName}`;
+        }
+        break;
+      }
+    } catch {
+      // Ignore non-PR embedded JSON scripts
+    }
+  }
+
+  const reviewDecision = parseReviewDecisionFromHtml(html);
+  return { baseRefName, headRefName, headRepoFullName, reviewDecision };
 }
 
 const REASON_PRIORITY = {

@@ -5,7 +5,7 @@ import {
   parseBlackbirdSearchJson,
   parseChecksRouteJson,
   parseGraphQLSearchPage,
-  parseSidebarPartialJson,
+  parsePullPageHtml,
   validateExtraQuery,
 } from './pr-utils.js';
 
@@ -397,8 +397,11 @@ async function fetchSinglePrStatus(pr, { timeoutMs = ENRICH_TIMEOUT_MS } = {}) {
   let rateLimited = false;
   let ciStatus = null;
   let reviewDecision = null;
+  let baseRefName = null;
+  let headRefName = null;
+  let headRepoFullName = null;
   let checksOk = false;
-  let sidebarOk = false;
+  let pageOk = false;
 
   await Promise.all([
     fetchBodyWithTimeout(
@@ -418,36 +421,48 @@ async function fetchSinglePrStatus(pr, { timeoutMs = ENRICH_TIMEOUT_MS } = {}) {
       })
       .catch(() => {}),
     fetchBodyWithTimeout(
-      `${pr.url}/partials/sidebar`,
-      { method: 'GET', credentials: 'include', headers: { Accept: 'application/json' } },
-      { mode: 'json', timeoutMs }
+      pr.url,
+      { method: 'GET', credentials: 'include', headers: { Accept: 'text/html,application/xhtml+xml' } },
+      { mode: 'text', timeoutMs }
     )
       .then((res) => {
         if (res.status === 429) {
           rateLimited = true;
           return;
         }
-        if (res.ok && res.json && !res.jsonError) {
-          reviewDecision = parseSidebarPartialJson(res.json);
-          sidebarOk = true;
+        if (res.ok && res.text && !detectLoggedOutHtml(res.text, res.finalUrl)) {
+          const parsed = parsePullPageHtml(res.text);
+          baseRefName = parsed.baseRefName;
+          headRefName = parsed.headRefName;
+          headRepoFullName = parsed.headRepoFullName;
+          reviewDecision = parsed.reviewDecision;
+          pageOk = true;
         }
       })
       .catch(() => {}),
   ]);
 
-  return { ciStatus, reviewDecision, ok: checksOk && sidebarOk, rateLimited };
+  return {
+    ciStatus,
+    reviewDecision,
+    baseRefName,
+    headRefName,
+    headRepoFullName,
+    ok: checksOk && pageOk,
+    rateLimited,
+  };
 }
 
 /**
- * Sole owner of session-mode CI & review status caching and freshness.
- * Retains fresh cached entries in `statusCache`, refreshes both endpoints
- * whenever an entry expires (e.g. pending CI after 90s), never caches failed
- * fetches, and stops early on HTTP 429.
+ * Sole owner of session-mode CI, review, and git branch-chain caching and
+ * freshness. Retains fresh cached entries in `statusCache`, refreshes both
+ * endpoints when an entry expires or `bypassCache` is true (manual refresh),
+ * never caches failed fetches, and stops early on HTTP 429.
  */
 export async function enrichSessionPrStatuses(
   prs,
   statusCache = {},
-  { now = Date.now(), timeoutMs = ENRICH_TIMEOUT_MS } = {}
+  { now = Date.now(), timeoutMs = ENRICH_TIMEOUT_MS, bypassCache = false } = {}
 ) {
   const nextCache = {};
   const toFetch = [];
@@ -457,9 +472,12 @@ export async function enrichSessionPrStatuses(
     const versionKey = pr.updatedAt || pr.createdAt || null;
     const cached = statusCache[pr.key];
 
-    if (isStatusCacheEntryFresh(cached, versionKey, now)) {
+    if (!bypassCache && isStatusCacheEntryFresh(cached, versionKey, now)) {
       pr.ciStatus = cached.ciStatus ?? null;
       pr.reviewDecision = cached.reviewDecision ?? null;
+      pr.baseRefName = cached.baseRefName ?? pr.baseRefName ?? null;
+      pr.headRefName = cached.headRefName ?? pr.headRefName ?? null;
+      pr.headRepoFullName = cached.headRepoFullName ?? pr.headRepoFullName ?? null;
       nextCache[pr.key] = cached;
     } else {
       toFetch.push(pr);
@@ -480,10 +498,16 @@ export async function enrichSessionPrStatuses(
         if (res.ok) {
           pr.ciStatus = res.ciStatus;
           pr.reviewDecision = res.reviewDecision;
+          pr.baseRefName = res.baseRefName;
+          pr.headRefName = res.headRefName;
+          pr.headRepoFullName = res.headRepoFullName;
           nextCache[pr.key] = {
             versionKey: pr.updatedAt || pr.createdAt || null,
             ciStatus: res.ciStatus,
             reviewDecision: res.reviewDecision,
+            baseRefName: res.baseRefName,
+            headRefName: res.headRefName,
+            headRepoFullName: res.headRepoFullName,
             fetchedAt: now,
           };
         }

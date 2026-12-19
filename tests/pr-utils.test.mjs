@@ -14,6 +14,7 @@ import {
   parseChecksRouteJson,
   parseGraphQLSearchPage,
   parsePrUrl,
+  parsePullPageHtml,
   parseSidebarPartialJson,
   parseStackPosition,
   sanitizeSettingsPatch,
@@ -451,4 +452,44 @@ test('parseChecksRouteJson and parseSidebarPartialJson extract CI and review sta
     }),
     'COMMENTED'
   );
+});
+
+test('parsePullPageHtml extracts exact base/head branch refs and review status, enabling restack ordering', () => {
+  const makePageHtml = (baseBranch, headBranch, reviewText = '') => {
+    const embedded = {
+      payload: {
+        pullRequestsLayoutRoute: {
+          pullRequest: {
+            baseBranch,
+            headBranch,
+            headRepositoryOwnerLogin: 'acme',
+            headRepositoryName: 'app',
+          },
+        },
+      },
+    };
+    return `<html><body><script type="application/json" data-target="react-app.embeddedData">${JSON.stringify(embedded)}</script><h3>Reviewers</h3><div>${reviewText}</div><h3>Assignees</h3></body></html>`;
+  };
+
+  const p200 = parsePullPageHtml(makePageHtml('main', 'feat/step-1'));
+  const p201 = parsePullPageHtml(makePageHtml('feat/step-1', 'feat/step-2'));
+  const p100 = parsePullPageHtml(makePageHtml('feat/step-2', 'feat/step-3', 'alice approved these changes'));
+
+  assert.equal(p200.baseRefName, 'main');
+  assert.equal(p200.headRefName, 'feat/step-1');
+  assert.equal(p200.headRepoFullName, 'acme/app');
+  assert.equal(p100.reviewDecision, 'APPROVED');
+
+  // Even though PR #100 has a lower number than #200 and #201, restacking it on top
+  // of feat/step-2 orders the stack strictly as 200 (1/3) -> 201 (2/3) -> 100 (3/3).
+  const grouped = groupPrsIntoStacks([
+    { key: 'acme/app#100', repoFullName: 'acme/app', number: 100, title: 'PROJ-1 top [3/3]', ...p100 },
+    { key: 'acme/app#200', repoFullName: 'acme/app', number: 200, title: 'PROJ-1 base', ...p200 },
+    { key: 'acme/app#201', repoFullName: 'acme/app', number: 201, title: 'PROJ-1 mid', ...p201 },
+  ]);
+
+  assert.equal(grouped.length, 1);
+  assert.equal(grouped[0].kind, 'stack');
+  assert.equal(grouped[0].detection, 'branch');
+  assert.deepEqual(grouped[0].prs.map((p) => p.number), [200, 201, 100]);
 });

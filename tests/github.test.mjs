@@ -34,14 +34,22 @@ test('enrichSessionPrStatuses refreshes expired PENDING CI and retains fresh ent
         },
       });
     }
-    if (String(url).endsWith('/partials/sidebar')) {
-      return jsonResponse({
+    if (String(url).endsWith('/pull/1')) {
+      const embedded = {
         payload: {
-          'pullRequestsConversationsRoute.Sidebar': {
-            value: '<h3>Reviewers</h3><div>No reviews yet</div><h3>Assignees</h3>',
+          pullRequestsLayoutRoute: {
+            pullRequest: {
+              baseBranch: 'main',
+              headBranch: 'feat/step-1',
+              headRepositoryOwnerLogin: 'acme',
+              headRepositoryName: 'app',
+            },
           },
         },
-      });
+      };
+      return htmlResponse(
+        `<script type="application/json" data-target="react-app.embeddedData">${JSON.stringify(embedded)}</script><h3>Reviewers</h3><div>No reviews yet</div><h3>Assignees</h3>`
+      );
     }
     throw new Error(`Unexpected URL: ${url}`);
   };
@@ -69,6 +77,9 @@ test('enrichSessionPrStatuses refreshes expired PENDING CI and retains fresh ent
         versionKey: '2026-12-18T10:00:00Z',
         ciStatus: 'PENDING',
         reviewDecision: null,
+        baseRefName: 'old-base',
+        headRefName: 'feat/step-1',
+        headRepoFullName: 'acme/app',
         fetchedAt: now - PENDING_CACHE_TTL_MS - 1_000,
       },
       // Fresh entry with both statuses populated -> MUST reuse and retain in nextCache without refetch
@@ -76,6 +87,9 @@ test('enrichSessionPrStatuses refreshes expired PENDING CI and retains fresh ent
         versionKey: '2026-12-18T11:00:00Z',
         ciStatus: 'SUCCESS',
         reviewDecision: 'APPROVED',
+        baseRefName: 'feat/step-1',
+        headRefName: 'feat/step-2',
+        headRepoFullName: 'acme/app',
         fetchedAt: now - 10_000,
       },
     };
@@ -83,15 +97,23 @@ test('enrichSessionPrStatuses refreshes expired PENDING CI and retains fresh ent
     const { prs: enriched, statusCache } = await enrichSessionPrStatuses(prs, initialCache, { now });
 
     assert.equal(enriched[0].ciStatus, 'SUCCESS');
-    assert.equal(enriched[0].reviewDecision, null);
+    assert.equal(enriched[0].baseRefName, 'main');
+    assert.equal(enriched[0].headRefName, 'feat/step-1');
     assert.equal(enriched[1].ciStatus, 'SUCCESS');
     assert.equal(enriched[1].reviewDecision, 'APPROVED');
+    assert.equal(enriched[1].baseRefName, 'feat/step-1');
 
     // Only PR #1 should have been fetched; PR #2 must stay retained in statusCache
     assert.equal(requestedUrls.length, 2);
-    assert.ok(requestedUrls.every((u) => u.includes('/pull/1/')));
+    assert.ok(requestedUrls.every((u) => u.includes('/pull/1')));
     assert.equal(statusCache['acme/app#1'].ciStatus, 'SUCCESS');
+    assert.equal(statusCache['acme/app#1'].baseRefName, 'main');
     assert.equal(statusCache['acme/app#2'].reviewDecision, 'APPROVED');
+
+    // bypassCache: true (manual Refresh) forces refetch even for fresh cached entries
+    requestedUrls.length = 0;
+    await enrichSessionPrStatuses([prs[0]], statusCache, { now, bypassCache: true });
+    assert.equal(requestedUrls.length, 2);
   } finally {
     globalThis.fetch = origFetch;
   }

@@ -670,7 +670,7 @@ el('syncBtn').addEventListener('click', async () => {
   currentState.syncing = true;
   renderHeader();
   try {
-    const res = await send({ type: 'SYNC_NOW' });
+    const res = await send({ type: 'SYNC_NOW', forceRefresh: true });
     applyPayload(res);
   } finally {
     currentState.syncing = false;

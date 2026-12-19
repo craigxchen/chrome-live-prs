@@ -50,6 +50,7 @@ function withMutationLock(fn) {
 let syncGeneration = 0;
 let activeSyncPromise = null;
 let pendingSync = false;
+let pendingForceRefresh = false;
 
 // --- Storage Accessors ---
 
@@ -318,7 +319,7 @@ async function ensureSyncAlarm(settings, { forceReset = false } = {}) {
 
 // --- Single Coordinated Sync Pipeline ---
 
-async function executeSyncOnce(targetGeneration) {
+async function executeSyncOnce(targetGeneration, { forceRefresh = false } = {}) {
   const { settings, token } = await readSettingsAndToken();
   if (!settings.enabled) {
     return;
@@ -340,10 +341,10 @@ async function executeSyncOnce(targetGeneration) {
 
     const dismissals = await readDismissals(fetched.viewerLogin);
 
-    // Pre-hydrate only FRESH cached statuses for instant first paint;
-    // enrichSessionPrStatuses remains sole owner of TTL expiration and refresh.
+    // Pre-hydrate only FRESH cached statuses/branches for instant first paint;
+    // skipped on manual forceRefresh so restacks and pushes update immediately.
     let allPrs = fetched.allPrs;
-    if (fetched.mode === 'session' && allPrs.length > 0) {
+    if (fetched.mode === 'session' && !forceRefresh && allPrs.length > 0) {
       const cache = await readStatusCache(fetched.viewerLogin);
       const now = Date.now();
       allPrs = allPrs.map((pr) => {
@@ -354,6 +355,9 @@ async function executeSyncOnce(targetGeneration) {
             ...pr,
             ciStatus: c.ciStatus ?? null,
             reviewDecision: c.reviewDecision ?? null,
+            baseRefName: c.baseRefName ?? pr.baseRefName ?? null,
+            headRefName: c.headRefName ?? pr.headRefName ?? null,
+            headRepoFullName: c.headRepoFullName ?? pr.headRepoFullName ?? null,
           };
         }
         return pr;
@@ -386,15 +390,23 @@ async function executeSyncOnce(targetGeneration) {
   if (targetGeneration !== syncGeneration) return;
 
   if (shouldEnrich) {
-    enrichInBackground(fetched.viewerLogin, activePrsForEnrich, targetGeneration).catch(() => {});
+    enrichInBackground(fetched.viewerLogin, activePrsForEnrich, targetGeneration, {
+      bypassCache: forceRefresh,
+    }).catch(() => {});
   }
 }
 
-async function enrichInBackground(viewerLogin, activePrs, expectedGeneration) {
+async function enrichInBackground(
+  viewerLogin,
+  activePrs,
+  expectedGeneration,
+  { bypassCache = false } = {}
+) {
   const statusCache = await readStatusCache(viewerLogin);
   const { prs: enriched, statusCache: nextCache } = await enrichSessionPrStatuses(
     activePrs,
-    statusCache
+    statusCache,
+    { bypassCache }
   );
 
   let updated = false;
@@ -413,9 +425,22 @@ async function enrichInBackground(viewerLogin, activePrs, expectedGeneration) {
       const curVer = pr.updatedAt || pr.createdAt || null;
       const enrichedVer = e.updatedAt || e.createdAt || null;
       if (curVer !== enrichedVer) return pr;
-      if (e.ciStatus !== pr.ciStatus || e.reviewDecision !== pr.reviewDecision) {
+      if (
+        e.ciStatus !== pr.ciStatus ||
+        e.reviewDecision !== pr.reviewDecision ||
+        e.baseRefName !== pr.baseRefName ||
+        e.headRefName !== pr.headRefName ||
+        e.headRepoFullName !== pr.headRepoFullName
+      ) {
         updated = true;
-        return { ...pr, ciStatus: e.ciStatus, reviewDecision: e.reviewDecision };
+        return {
+          ...pr,
+          ciStatus: e.ciStatus,
+          reviewDecision: e.reviewDecision,
+          baseRefName: e.baseRefName,
+          headRefName: e.headRefName,
+          headRepoFullName: e.headRepoFullName,
+        };
       }
       return pr;
     });
@@ -430,30 +455,34 @@ async function enrichInBackground(viewerLogin, activePrs, expectedGeneration) {
   }
 }
 
-function requestSync({ invalidateInFlight = false } = {}) {
+function requestSync({ invalidateInFlight = false, forceRefresh = false } = {}) {
   if (invalidateInFlight) {
     syncGeneration += 1;
   }
 
   if (activeSyncPromise) {
     pendingSync = true;
+    pendingForceRefresh = pendingForceRefresh || forceRefresh;
     return activeSyncPromise.then(() =>
       activeSyncPromise ? activeSyncPromise : buildUiPayload()
     );
   }
 
+  let runForceRefresh = forceRefresh;
   const runner = (async () => {
     try {
       let shouldRun = true;
       while (shouldRun) {
         shouldRun = false;
+        const curForce = runForceRefresh;
+        runForceRefresh = false;
         // Distinct generation for every sync execution prevents overlapping
         // background enrichment jobs from overwriting newer snapshots.
         syncGeneration += 1;
         const gen = syncGeneration;
 
         try {
-          await executeSyncOnce(gen);
+          await executeSyncOnce(gen, { forceRefresh: curForce });
         } catch (err) {
           await withMutationLock(async () => {
             if (gen !== syncGeneration) return;
@@ -480,6 +509,8 @@ function requestSync({ invalidateInFlight = false } = {}) {
 
         if (pendingSync) {
           pendingSync = false;
+          runForceRefresh = pendingForceRefresh;
+          pendingForceRefresh = false;
           shouldRun = true;
         }
       }
@@ -584,7 +615,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
             sendResponse({ ok: true, ...payload });
             break;
           }
-          const payload = await requestSync();
+          const payload = await requestSync({ forceRefresh: Boolean(msg.forceRefresh) });
           sendResponse({ ok: true, ...payload });
           break;
         }
