@@ -23,6 +23,7 @@ const MAX_GRAPHQL_PAGES = 4; // up to 200 PRs per category
 const MAX_BLACKBIRD_PAGES = 5; // up to 50 PRs per category
 export const STATUS_CACHE_TTL_MS = 5 * 60_000;
 export const PENDING_CACHE_TTL_MS = 90_000;
+export const STATUS_CACHE_SCHEMA_VERSION = 2;
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -386,7 +387,8 @@ export async function fetchOpenPullRequests(settings, { token = '' } = {}) {
 }
 
 export function isStatusCacheEntryFresh(entry, versionKey, now = Date.now()) {
-  if (!entry || entry.versionKey !== versionKey) return false;
+  if (!entry || entry.schemaVersion !== STATUS_CACHE_SCHEMA_VERSION) return false;
+  if (entry.versionKey !== versionKey) return false;
   const age = now - (entry.fetchedAt || 0);
   if (age < 0) return false;
   const ttl = entry.ciStatus === 'PENDING' ? PENDING_CACHE_TTL_MS : STATUS_CACHE_TTL_MS;
@@ -448,16 +450,17 @@ async function fetchSinglePrStatus(pr, { timeoutMs = ENRICH_TIMEOUT_MS } = {}) {
     baseRefName,
     headRefName,
     headRepoFullName,
-    ok: checksOk && pageOk,
+    checksOk,
+    pageOk,
     rateLimited,
   };
 }
 
 /**
  * Sole owner of session-mode CI, review, and git branch-chain caching and
- * freshness. Retains fresh cached entries in `statusCache`, refreshes both
- * endpoints when an entry expires or `bypassCache` is true (manual refresh),
- * never caches failed fetches, and stops early on HTTP 429.
+ * freshness. Applies PR-page branch/review data independently of `/checks` so
+ * a PR without checks still gets exact stack ordering, retains fresh v2 cache
+ * entries, and stops early on HTTP 429.
  */
 export async function enrichSessionPrStatuses(
   prs,
@@ -484,7 +487,7 @@ export async function enrichSessionPrStatuses(
     }
   }
 
-  const CONCURRENCY = 2;
+  const CONCURRENCY = 3;
   let hitRateLimit = false;
   for (let i = 0; i < toFetch.length && !hitRateLimit; i += CONCURRENCY) {
     const batch = toFetch.slice(i, i + CONCURRENCY);
@@ -495,13 +498,20 @@ export async function enrichSessionPrStatuses(
           hitRateLimit = true;
           return;
         }
-        if (res.ok) {
+        if (res.checksOk) {
           pr.ciStatus = res.ciStatus;
+        }
+        if (res.pageOk) {
           pr.reviewDecision = res.reviewDecision;
           pr.baseRefName = res.baseRefName;
           pr.headRefName = res.headRefName;
           pr.headRepoFullName = res.headRepoFullName;
+        }
+        // Cache only when both succeeded (so a failed /checks retries on next sync,
+        // while successful pageOk data is still applied to the live PR immediately).
+        if (res.checksOk && res.pageOk) {
           nextCache[pr.key] = {
+            schemaVersion: STATUS_CACHE_SCHEMA_VERSION,
             versionKey: pr.updatedAt || pr.createdAt || null,
             ciStatus: res.ciStatus,
             reviewDecision: res.reviewDecision,

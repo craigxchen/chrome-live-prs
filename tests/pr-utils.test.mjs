@@ -492,4 +492,12 @@ test('parsePullPageHtml extracts exact base/head branch refs and review status, 
   assert.equal(grouped[0].kind, 'stack');
   assert.equal(grouped[0].detection, 'branch');
   assert.deepEqual(grouped[0].prs.map((p) => p.number), [200, 201, 100]);
+
+  // Classic GitHub HTML .base-ref / .head-ref fallback
+  const classic = parsePullPageHtml(
+    '<span class="commit-ref base-ref"><a href="/acme/app/tree/main">main</a></span>' +
+      '<span class="commit-ref head-ref"><a href="/acme/app/tree/feat/classic">feat/classic</a></span>'
+  );
+  assert.equal(classic.baseRefName, 'main');
+  assert.equal(classic.headRefName, 'feat/classic');
 });

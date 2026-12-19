@@ -390,9 +390,19 @@ async function executeSyncOnce(targetGeneration, { forceRefresh = false } = {}) 
   if (targetGeneration !== syncGeneration) return;
 
   if (shouldEnrich) {
-    enrichInBackground(fetched.viewerLogin, activePrsForEnrich, targetGeneration, {
-      bypassCache: forceRefresh,
-    }).catch(() => {});
+    const enrichPromise = enrichInBackground(
+      fetched.viewerLogin,
+      activePrsForEnrich,
+      targetGeneration,
+      { bypassCache: forceRefresh }
+    );
+    // On manual Refresh, wait for branch-chain & status enrichment so the spinner
+    // completes with the updated stack order and badges immediately.
+    if (forceRefresh) {
+      await enrichPromise.catch(() => {});
+    } else {
+      enrichPromise.catch(() => {});
+    }
   }
 }
 
@@ -446,7 +456,14 @@ async function enrichInBackground(
     });
 
     if (updated) {
-      await writeLastSync({ allPrs: updatedAll });
+      const branchCount = updatedAll.filter((p) => p.baseRefName && p.headRefName).length;
+      await writeLastSync({
+        allPrs: updatedAll,
+        debug: {
+          ...(lastSync.debug || {}),
+          branches: `${branchCount}/${updatedAll.length}`,
+        },
+      });
     }
   });
 

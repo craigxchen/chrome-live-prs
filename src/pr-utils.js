@@ -425,6 +425,7 @@ export function parseSidebarPartialJson(json) {
 /**
  * Parse exact git branch refs (baseBranch / headBranch / headRepoFullName) and
  * review status from a GitHub PR HTML page (`https://github.com/o/r/pull/n`).
+ * Supports React embeddedData, inline JSON fallback, and classic PR ref spans.
  */
 export function parsePullPageHtml(html) {
   if (!html || typeof html !== 'string') {
@@ -453,6 +454,35 @@ export function parsePullPageHtml(html) {
     } catch {
       // Ignore non-PR embedded JSON scripts
     }
+  }
+
+  // Fallback 1: JSON key match anywhere in embedded payloads (covers route-name shifts)
+  if (!baseRefName || !headRefName) {
+    const baseMatch = html.match(/"baseBranch"\s*:\s*"([^"]+)"/);
+    const headMatch = html.match(/"headBranch"\s*:\s*"([^"]+)"/);
+    if (baseMatch && !baseRefName) baseRefName = baseMatch[1];
+    if (headMatch && !headRefName) headRefName = headMatch[1];
+    if (!headRepoFullName) {
+      const ownerM = html.match(/"headRepositoryOwnerLogin"\s*:\s*"([^"]+)"/);
+      const nameM = html.match(/"headRepositoryName"\s*:\s*"([^"]+)"/);
+      if (ownerM && nameM) headRepoFullName = `${ownerM[1]}/${nameM[1]}`;
+    }
+  }
+
+  // Fallback 2: Classic GitHub PR header spans (.base-ref / .head-ref)
+  if (!baseRefName || !headRefName) {
+    const extractRefSpan = (cls) => {
+      const re = new RegExp(`<span[^>]*class="[^"]*\\b${cls}\\b[^"]*"[^>]*>([\\s\\S]*?)<\\/span>`, 'i');
+      const match = html.match(re);
+      if (!match) return null;
+      const text = stripInlineHtml(match[1]);
+      if (!text) return null;
+      // Classic cross-fork refs look like "forkOwner:branch-name"
+      const colonIdx = text.indexOf(':');
+      return colonIdx !== -1 ? text.slice(colonIdx + 1).trim() : text;
+    };
+    if (!baseRefName) baseRefName = extractRefSpan('base-ref');
+    if (!headRefName) headRefName = extractRefSpan('head-ref');
   }
 
   const reviewDecision = parseReviewDecisionFromHtml(html);

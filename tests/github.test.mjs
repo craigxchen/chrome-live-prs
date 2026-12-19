@@ -4,6 +4,7 @@ import {
   enrichSessionPrStatuses,
   fetchOpenPullRequests,
   PENDING_CACHE_TTL_MS,
+  STATUS_CACHE_SCHEMA_VERSION,
 } from '../src/github.js';
 
 function jsonResponse(obj, status = 200) {
@@ -82,8 +83,9 @@ test('enrichSessionPrStatuses refreshes expired PENDING CI and retains fresh ent
         headRepoFullName: 'acme/app',
         fetchedAt: now - PENDING_CACHE_TTL_MS - 1_000,
       },
-      // Fresh entry with both statuses populated -> MUST reuse and retain in nextCache without refetch
+      // Fresh v2 entry with both statuses populated -> MUST reuse and retain in nextCache without refetch
       'acme/app#2': {
+        schemaVersion: STATUS_CACHE_SCHEMA_VERSION,
         versionKey: '2026-12-18T11:00:00Z',
         ciStatus: 'SUCCESS',
         reviewDecision: 'APPROVED',
@@ -114,6 +116,43 @@ test('enrichSessionPrStatuses refreshes expired PENDING CI and retains fresh ent
     requestedUrls.length = 0;
     await enrichSessionPrStatuses([prs[0]], statusCache, { now, bypassCache: true });
     assert.equal(requestedUrls.length, 2);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('enrichSessionPrStatuses applies PR page branch refs even if /checks fails', async () => {
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    if (String(url).endsWith('/checks')) {
+      return new Response('Not Found', { status: 404 });
+    }
+    const embedded = {
+      payload: {
+        pullRequestsLayoutRoute: {
+          pullRequest: {
+            baseBranch: 'main',
+            headBranch: 'feat/draft-base',
+            headRepositoryOwnerLogin: 'acme',
+            headRepositoryName: 'app',
+          },
+        },
+      },
+    };
+    return htmlResponse(
+      `<script type="application/json" data-target="react-app.embeddedData">${JSON.stringify(embedded)}</script>`
+    );
+  };
+
+  try {
+    const { prs, statusCache } = await enrichSessionPrStatuses(
+      [{ key: 'acme/app#9', url: 'https://github.com/acme/app/pull/9', createdAt: '2026-12-18T10:00:00Z' }],
+      {}
+    );
+    assert.equal(prs[0].baseRefName, 'main');
+    assert.equal(prs[0].headRefName, 'feat/draft-base');
+    // Partial failure should NOT be cached as a full entry
+    assert.equal('acme/app#9' in statusCache, false);
   } finally {
     globalThis.fetch = origFetch;
   }
