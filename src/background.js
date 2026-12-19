@@ -358,6 +358,9 @@ async function executeSyncOnce(targetGeneration, { forceRefresh = false } = {}) 
             baseRefName: c.baseRefName ?? pr.baseRefName ?? null,
             headRefName: c.headRefName ?? pr.headRefName ?? null,
             headRepoFullName: c.headRepoFullName ?? pr.headRepoFullName ?? null,
+            stackId: c.stackId ?? pr.stackId ?? null,
+            stackPosition: c.stackPosition ?? pr.stackPosition ?? null,
+            stackSize: c.stackSize ?? pr.stackSize ?? null,
           };
         }
         return pr;
@@ -440,7 +443,10 @@ async function enrichInBackground(
         e.reviewDecision !== pr.reviewDecision ||
         e.baseRefName !== pr.baseRefName ||
         e.headRefName !== pr.headRefName ||
-        e.headRepoFullName !== pr.headRepoFullName
+        e.headRepoFullName !== pr.headRepoFullName ||
+        e.stackId !== pr.stackId ||
+        e.stackPosition !== pr.stackPosition ||
+        e.stackSize !== pr.stackSize
       ) {
         updated = true;
         return {
@@ -450,6 +456,9 @@ async function enrichInBackground(
           baseRefName: e.baseRefName,
           headRefName: e.headRefName,
           headRepoFullName: e.headRepoFullName,
+          stackId: e.stackId,
+          stackPosition: e.stackPosition,
+          stackSize: e.stackSize,
         };
       }
       return pr;

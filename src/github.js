@@ -23,7 +23,7 @@ const MAX_GRAPHQL_PAGES = 4; // up to 200 PRs per category
 const MAX_BLACKBIRD_PAGES = 5; // up to 50 PRs per category
 export const STATUS_CACHE_TTL_MS = 5 * 60_000;
 export const PENDING_CACHE_TTL_MS = 90_000;
-export const STATUS_CACHE_SCHEMA_VERSION = 2;
+export const STATUS_CACHE_SCHEMA_VERSION = 3;
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -402,6 +402,9 @@ async function fetchSinglePrStatus(pr, { timeoutMs = ENRICH_TIMEOUT_MS } = {}) {
   let baseRefName = null;
   let headRefName = null;
   let headRepoFullName = null;
+  let stackId = null;
+  let stackPosition = null;
+  let stackSize = null;
   let checksOk = false;
   let pageOk = false;
 
@@ -437,6 +440,9 @@ async function fetchSinglePrStatus(pr, { timeoutMs = ENRICH_TIMEOUT_MS } = {}) {
           baseRefName = parsed.baseRefName;
           headRefName = parsed.headRefName;
           headRepoFullName = parsed.headRepoFullName;
+          stackId = parsed.stackId;
+          stackPosition = parsed.stackPosition;
+          stackSize = parsed.stackSize;
           reviewDecision = parsed.reviewDecision;
           pageOk = true;
         }
@@ -450,6 +456,9 @@ async function fetchSinglePrStatus(pr, { timeoutMs = ENRICH_TIMEOUT_MS } = {}) {
     baseRefName,
     headRefName,
     headRepoFullName,
+    stackId,
+    stackPosition,
+    stackSize,
     checksOk,
     pageOk,
     rateLimited,
@@ -458,8 +467,8 @@ async function fetchSinglePrStatus(pr, { timeoutMs = ENRICH_TIMEOUT_MS } = {}) {
 
 /**
  * Sole owner of session-mode CI, review, and git branch-chain caching and
- * freshness. Applies PR-page branch/review data independently of `/checks` so
- * a PR without checks still gets exact stack ordering, retains fresh v2 cache
+ * freshness. Applies PR-page branch/review/stack data independently of `/checks`
+ * so a PR without checks still gets exact stack ordering, retains fresh cache
  * entries, and stops early on HTTP 429.
  */
 export async function enrichSessionPrStatuses(
@@ -481,6 +490,9 @@ export async function enrichSessionPrStatuses(
       pr.baseRefName = cached.baseRefName ?? pr.baseRefName ?? null;
       pr.headRefName = cached.headRefName ?? pr.headRefName ?? null;
       pr.headRepoFullName = cached.headRepoFullName ?? pr.headRepoFullName ?? null;
+      pr.stackId = cached.stackId ?? pr.stackId ?? null;
+      pr.stackPosition = cached.stackPosition ?? pr.stackPosition ?? null;
+      pr.stackSize = cached.stackSize ?? pr.stackSize ?? null;
       nextCache[pr.key] = cached;
     } else {
       toFetch.push(pr);
@@ -506,6 +518,9 @@ export async function enrichSessionPrStatuses(
           pr.baseRefName = res.baseRefName;
           pr.headRefName = res.headRefName;
           pr.headRepoFullName = res.headRepoFullName;
+          pr.stackId = res.stackId;
+          pr.stackPosition = res.stackPosition;
+          pr.stackSize = res.stackSize;
         }
         // Cache only when both succeeded (so a failed /checks retries on next sync,
         // while successful pageOk data is still applied to the live PR immediately).
@@ -518,6 +533,9 @@ export async function enrichSessionPrStatuses(
             baseRefName: res.baseRefName,
             headRefName: res.headRefName,
             headRepoFullName: res.headRepoFullName,
+            stackId: res.stackId,
+            stackPosition: res.stackPosition,
+            stackSize: res.stackSize,
             fetchedAt: now,
           };
         }

@@ -429,12 +429,23 @@ export function parseSidebarPartialJson(json) {
  */
 export function parsePullPageHtml(html) {
   if (!html || typeof html !== 'string') {
-    return { baseRefName: null, headRefName: null, headRepoFullName: null, reviewDecision: null };
+    return {
+      baseRefName: null,
+      headRefName: null,
+      headRepoFullName: null,
+      stackId: null,
+      stackPosition: null,
+      stackSize: null,
+      reviewDecision: null,
+    };
   }
 
   let baseRefName = null;
   let headRefName = null;
   let headRepoFullName = null;
+  let stackId = null;
+  let stackPosition = null;
+  let stackSize = null;
 
   const scriptRe =
     /<script[^>]*data-target="react-app\.embeddedData"[^>]*>([\s\S]*?)<\/script>/gi;
@@ -442,12 +453,23 @@ export function parsePullPageHtml(html) {
   while ((m = scriptRe.exec(html)) !== null) {
     try {
       const json = JSON.parse(m[1]);
-      const pr = json?.payload?.pullRequestsLayoutRoute?.pullRequest;
+      const layout = json?.payload?.pullRequestsLayoutRoute;
+      const pr = layout?.pullRequest;
       if (pr && typeof pr === 'object') {
         baseRefName = typeof pr.baseBranch === 'string' ? pr.baseBranch : null;
         headRefName = typeof pr.headBranch === 'string' ? pr.headBranch : null;
         if (pr.headRepositoryOwnerLogin && pr.headRepositoryName) {
           headRepoFullName = `${pr.headRepositoryOwnerLogin}/${pr.headRepositoryName}`;
+        }
+        const st = layout?.stack;
+        if (st && typeof st === 'object') {
+          if (st.id !== undefined && st.id !== null) stackId = String(st.id);
+          const pos = Number(st.position);
+          const size = Number(st.size);
+          if (Number.isFinite(pos) && pos >= 1 && Number.isFinite(size) && size >= 2) {
+            stackPosition = pos;
+            stackSize = size;
+          }
         }
         break;
       }
@@ -486,7 +508,15 @@ export function parsePullPageHtml(html) {
   }
 
   const reviewDecision = parseReviewDecisionFromHtml(html);
-  return { baseRefName, headRefName, headRepoFullName, reviewDecision };
+  return {
+    baseRefName,
+    headRefName,
+    headRepoFullName,
+    stackId,
+    stackPosition,
+    stackSize,
+    reviewDecision,
+  };
 }
 
 const REASON_PRIORITY = {
@@ -595,11 +625,46 @@ export function groupPrsIntoStacks(prs) {
     byRepo.get(repoKey).push(pr);
   }
 
+  // Pass 0: GitHub native stack IDs (preserves full stack membership & positions
+  // even when earlier PRs in the stack have already been merged).
+  const byNativeStack = new Map();
+  for (const pr of list) {
+    if (!pr.stackId) continue;
+    const repoKey = (pr.repoFullName || `${pr.owner}/${pr.repo}`).toLowerCase();
+    const sKey = `${repoKey}::${pr.stackId}`;
+    if (!byNativeStack.has(sKey)) byNativeStack.set(sKey, { repoKey, stackId: pr.stackId, prs: [] });
+    byNativeStack.get(sKey).prs.push(pr);
+  }
+
+  for (const { repoKey, stackId, prs: groupPrs } of byNativeStack.values()) {
+    if (groupPrs.length < 2) continue;
+    const ordered = [...groupPrs].sort((a, b) => {
+      const pa = Number.isFinite(a.stackPosition) ? a.stackPosition : 9999;
+      const pb = Number.isFinite(b.stackPosition) ? b.stackPosition : 9999;
+      if (pa !== pb) return pa - pb;
+      return a.number - b.number;
+    });
+    for (const item of ordered) claimed.add(item.key);
+    const ticket = ordered.map((p) => extractTicketId(p.title)).find(Boolean);
+    const label = ticket || ordered[0].headRefName || `Stack #${ordered[0].number}`;
+    const minOrder = Math.min(...ordered.map((p) => indexByKey.get(p.key) ?? 9999));
+    stackNodes.push({
+      kind: 'stack',
+      id: `stack:native:${repoKey}:${stackId}`,
+      repoFullName: ordered[0].repoFullName,
+      label,
+      detection: 'native',
+      sortRank: minOrder,
+      prs: ordered,
+    });
+  }
+
   for (const [repoKey, repoPrs] of byRepo.entries()) {
+    const unclaimedRepoPrs = repoPrs.filter((p) => !claimed.has(p.key));
     // Only link PRs whose head branch lives in the base repository itself
     // (or omit headRepoFullName when matching within same repo in tests).
     const byHead = new Map();
-    for (const pr of repoPrs) {
+    for (const pr of unclaimedRepoPrs) {
       if (!pr.headRefName) continue;
       const headRepo = pr.headRepoFullName ? pr.headRepoFullName.toLowerCase() : repoKey;
       if (headRepo !== repoKey) continue;
@@ -609,7 +674,7 @@ export function groupPrsIntoStacks(prs) {
 
     const parentOf = new Map();
     const childrenOf = new Map();
-    for (const pr of repoPrs) {
+    for (const pr of unclaimedRepoPrs) {
       const headRepo = pr.headRepoFullName ? pr.headRepoFullName.toLowerCase() : repoKey;
       if (headRepo !== repoKey) continue;
       if (pr.baseRefName && byHead.has(pr.baseRefName)) {
@@ -623,7 +688,7 @@ export function groupPrsIntoStacks(prs) {
     }
 
     const visited = new Set();
-    for (const pr of repoPrs) {
+    for (const pr of unclaimedRepoPrs) {
       if (visited.has(pr.key)) continue;
       if (!parentOf.has(pr.key) && !childrenOf.has(pr.key)) continue;
 

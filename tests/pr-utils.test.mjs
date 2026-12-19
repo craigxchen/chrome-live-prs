@@ -500,4 +500,38 @@ test('parsePullPageHtml extracts exact base/head branch refs and review status, 
   );
   assert.equal(classic.baseRefName, 'main');
   assert.equal(classic.headRefName, 'feat/classic');
+
+  // Native GitHub layout.stack preserves true 2/3 & 3/3 positions after 1/3 is merged
+  const makeNativeStackHtml = (baseBranch, headBranch, stackId, position, size) => {
+    const embedded = {
+      payload: {
+        pullRequestsLayoutRoute: {
+          pullRequest: {
+            baseBranch,
+            headBranch,
+            headRepositoryOwnerLogin: 'acme',
+            headRepositoryName: 'app',
+          },
+          stack: { id: stackId, position, size },
+        },
+      },
+    };
+    return `<script type="application/json" data-target="react-app.embeddedData">${JSON.stringify(embedded)}</script>`;
+  };
+
+  const s2 = parsePullPageHtml(makeNativeStackHtml('main', 'feat/step-2', 9901, 2, 3));
+  const s3 = parsePullPageHtml(makeNativeStackHtml('feat/step-2', 'feat/step-3', 9901, 3, 3));
+  assert.equal(s2.stackId, '9901');
+  assert.equal(s2.stackPosition, 2);
+  assert.equal(s2.stackSize, 3);
+  assert.equal(s3.stackPosition, 3);
+  assert.equal(s3.stackSize, 3);
+
+  const nativeGrouped = groupPrsIntoStacks([
+    { key: 'acme/app#70', repoFullName: 'acme/app', number: 70, title: 'Top PR', ...s3 },
+    { key: 'acme/app#80', repoFullName: 'acme/app', number: 80, title: 'Mid PR', ...s2 },
+  ]);
+  assert.equal(nativeGrouped.length, 1);
+  assert.equal(nativeGrouped[0].detection, 'native');
+  assert.deepEqual(nativeGrouped[0].prs.map((p) => p.number), [80, 70]);
 });

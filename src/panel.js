@@ -2,6 +2,7 @@ import {
   buildGitHubSearchQueries,
   DEFAULT_SETTINGS,
   groupPrsIntoStacks,
+  parseStackPosition,
   validateExtraQuery,
 } from './pr-utils.js';
 
@@ -56,6 +57,19 @@ function formatRelativeTime(isoOrMs) {
   return `${diffDays}d`;
 }
 
+function resolveDisplayStackPos(pr, fallbackIndex = null, fallbackTotal = null) {
+  if (Number.isFinite(pr.stackPosition) && Number.isFinite(pr.stackSize) && pr.stackSize >= 2) {
+    return `${pr.stackPosition}/${pr.stackSize}`;
+  }
+  const fromTitle = parseStackPosition(pr.title);
+  if (fromTitle) {
+    return `${fromTitle.index}/${fromTitle.total}`;
+  }
+  if (fallbackIndex !== null && fallbackTotal !== null && fallbackTotal >= 2) {
+    return `${fallbackIndex}/${fallbackTotal}`;
+  }
+  return null;
+}
 function shortRepoName(repoFullName) {
   if (!repoFullName) return '';
   const parts = repoFullName.split('/');
@@ -312,8 +326,9 @@ function createStackFolder(stackNode, { openSet, activePrKey }) {
   children.className = 'stack-children';
   const total = stackNode.prs.length;
   stackNode.prs.forEach((pr, idx) => {
+    const stackPos = resolveDisplayStackPos(pr, idx + 1, total);
     children.appendChild(
-      createPrRow(pr, { stackPos: `${idx + 1}/${total}`, openSet, activePrKey })
+      createPrRow(pr, { stackPos, openSet, activePrKey })
     );
   });
 
@@ -457,7 +472,10 @@ function renderList() {
         if (node.kind === 'stack') {
           listEl.appendChild(createStackFolder(node, { openSet, activePrKey }));
         } else {
-          listEl.appendChild(createPrRow(node.pr, { openSet, activePrKey }));
+          const singleStackPos = resolveDisplayStackPos(node.pr);
+          listEl.appendChild(
+            createPrRow(node.pr, { stackPos: singleStackPos, openSet, activePrKey })
+          );
         }
       }
     } else {
